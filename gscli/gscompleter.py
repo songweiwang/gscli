@@ -1,3 +1,4 @@
+import fnmatch
 import logging
 import re
 from itertools import count, repeat, chain
@@ -60,6 +61,26 @@ arg_default_type_strip_regex = re.compile(r"::[\w\.]+(\[\])?$")
 
 normalize_ref = lambda ref: ref if ref[0] == '"' else '"' + ref.lower() + '"'
 
+# 系统 schema：其下的对象默认不进常规补全，只有输入长度 >= gated_min_prefix、
+# 或用户显式写了 schema 前缀（如 pg_catalog.）时才提示。
+# 这里只给默认值，实际以 gslirc 的 [main] gated_schemas 为准（支持 * 通配）。
+DEFAULT_GATED_SCHEMAS = (
+    "pg_*",
+    "information_schema",
+    "dbe_*",
+    "blockchain",
+    "cstore",
+    "db4ai",
+    "pkg_service",
+    "pkg_util",
+    "prvt_ilm",
+    "resource_manager",
+    "snapshot",
+    "sqladvisor",
+    "sys",
+)
+DEFAULT_GATED_MIN_PREFIX = 3
+
 
 def generate_alias(tbl):
     """Generate a table alias, consisting of all upper-case letters in
@@ -113,6 +134,21 @@ class GSCompleter(Completer):
             "asterisk_column_order", "table_order"
         )
 
+        # 系统 schema 闸门（见 DEFAULT_GATED_SCHEMAS）
+        gated = settings.get("gated_schemas") or DEFAULT_GATED_SCHEMAS
+        if isinstance(gated, str):
+            gated = gated.split(",")
+        self.gated_patterns = [str(g).strip().lower() for g in gated if str(g).strip()]
+        try:
+            self.gated_min_prefix = int(settings.get("gated_min_prefix", DEFAULT_GATED_MIN_PREFIX))
+        except (TypeError, ValueError):
+            self.gated_min_prefix = DEFAULT_GATED_MIN_PREFIX
+        # 系统 schema 的列名是否进入 all_completions（只影响 Smart Completion
+        # 关闭时的全量前缀匹配）；默认不进，避免全量候选被系统列名淹没
+        self.system_columns_in_all_completions = settings.get(
+            "system_columns_in_all_completions", False
+        )
+
         keyword_casing = settings.get("keyword_casing", "upper").lower()
         if keyword_casing not in ("upper", "lower", "auto"):
             keyword_casing = "upper"
@@ -125,6 +161,43 @@ class GSCompleter(Completer):
         self.casing = {}
 
         self.all_completions = set(self.keywords + self.functions)
+
+    # ---- 系统 schema 闸门 ----
+
+    def is_gated_schema(self, schema):
+        """该 schema 是否属于"系统 schema"（默认不参与补全）。"""
+        if not schema:
+            return False
+        name = str(schema).lower()
+        return any(fnmatch.fnmatchcase(name, pat) for pat in self.gated_patterns)
+
+    def gated_visible(self, schema, word, explicit=False):
+        """系统 schema 下的对象这次要不要出。
+
+        - 用户显式写了 schema 前缀（pg_catalog. / sys.）：无条件放行
+        - 非系统 schema：无条件放行
+        - 系统 schema：输入长度达到 gated_min_prefix 才放行
+        """
+        if explicit or not self.is_gated_schema(schema):
+            return True
+        return len(word or "") >= self.gated_min_prefix
+
+    def _prefilter_function_names(self, word, functions):
+        """先按函数名筛一遍，避免给几千个候选都拼参数签名（_make_cand 很贵）。
+
+        匹配语义与 find_matches 的 fuzzy 分支一致：把输入拆成字符、用 .*? 连接后
+        在函数名里找。筛出来为空时退回全量，保证不会因为语义偏差漏掉候选。
+        """
+        text = last_word(word or "", include="most_punctuations").lower()
+        if text.startswith('"'):
+            text = text[1:]
+        if not text:
+            return functions
+        pattern = re.compile("(%s)" % ".*?".join(map(re.escape, text)))
+        # populate_functions 返回的是 SchemaObject（名字在 .name），
+        # 不是 FunctionMetadata
+        hit = [f for f in functions if pattern.search(f.name.lower())]
+        return hit or functions
 
     def escape_name(self, name):
         if name and (
@@ -223,7 +296,10 @@ class GSCompleter(Completer):
                 default=default,
             )
             metadata[schema][relname][colname] = column
-            self.all_completions.add(colname)
+            # 系统 schema 的列名默认不进“全量补全集合”（只在 Smart Completion
+            # 关闭时用得上），否则几千个系统列名会把兜底候选淹掉。
+            if self.system_columns_in_all_completions or not self.is_gated_schema(schema):
+                self.all_completions.add(colname)
 
     def extend_functions(self, func_data):
 
@@ -236,10 +312,11 @@ class GSCompleter(Completer):
         for f in func_data:
             schema, func = self.escaped_names([f.schema_name, f.func_name])
 
-            if func in metadata[schema]:
-                metadata[schema][func].append(f)
+            bucket = metadata.setdefault(schema, {})
+            if func in bucket:
+                bucket[func].append(f)
             else:
-                metadata[schema][func] = [f]
+                bucket[func] = [f]
 
             self.all_completions.add(func)
 
@@ -274,8 +351,12 @@ class GSCompleter(Completer):
             parentschema, childschema = e([fk.parentschema, fk.childschema])
             parenttable, childtable = e([fk.parenttable, fk.childtable])
             childcol, parcol = e([fk.childcolumn, fk.parentcolumn])
-            childcolmeta = meta[childschema][childtable][childcol]
-            parcolmeta = meta[parentschema][parenttable][parcol]
+            try:
+                childcolmeta = meta[childschema][childtable][childcol]
+                parcolmeta = meta[parentschema][parenttable][parcol]
+            except KeyError:
+                # 某一侧没加载（被过滤掉的 pg_toast、没权限的 schema 等）
+                continue
             fk = ForeignKey(
                 parentschema, parenttable, parcol, childschema, childtable, childcol
             )
@@ -697,13 +778,22 @@ class GSCompleter(Completer):
         return self.find_matches(word_before_cursor, conds, meta="join")
 
     def get_function_matches(self, suggestion, word_before_cursor, alias=False):
+        # 系统 schema 的函数（pg_catalog 的 count()/now()/pg_stat_* 等）受闸门控制：
+        # 输入够长、或用户显式写了 schema 前缀时才出现
+        explicit_schema = bool(suggestion.schema)
+
+        def schema_ok(f):
+            return self.gated_visible(
+                f.schema_name, word_before_cursor, explicit_schema
+            )
 
         if suggestion.usage == "from":
             # Only suggest functions allowed in FROM clause
 
             def filt(f):
                 return (
-                    not f.is_aggregate
+                    schema_ok(f)
+                    and not f.is_aggregate
                     and not f.is_window
                     and not f.is_extension
                     and (
@@ -717,8 +807,16 @@ class GSCompleter(Completer):
             alias = False
 
             def filt(f):
-                return not f.is_extension and (
-                    f.is_public or f.schema_name == suggestion.schema
+                # 这里必须带上 search_path：pg_catalog 是隐式 search_path 的一员，
+                # 少了这一条，count()/now()/pg_stat_* 这些内置函数永远进不来
+                return (
+                    schema_ok(f)
+                    and not f.is_extension
+                    and (
+                        f.is_public
+                        or f.schema_name in self.search_path
+                        or f.schema_name == suggestion.schema
+                    )
                 )
 
         arg_mode = {"signature": "signature", "special": None}.get(
@@ -728,7 +826,11 @@ class GSCompleter(Completer):
         # Function overloading means we way have multiple functions of the same
         # name at this point, so keep unique names only
         all_functions = self.populate_functions(suggestion.schema, filt)
-        funcs = {self._make_cand(f, alias, suggestion, arg_mode) for f in all_functions}
+        # 先按名字筛一轮，再给幸存者拼参数签名 —— 几千个候选逐个 _make_cand 会很慢
+        candidates = self._prefilter_function_names(
+            word_before_cursor, all_functions
+        )
+        funcs = {self._make_cand(f, alias, suggestion, arg_mode) for f in candidates}
 
         matches = self.find_matches(word_before_cursor, funcs, meta="function")
 
@@ -746,8 +848,9 @@ class GSCompleter(Completer):
 
         # Unless we're sure the user really wants them, hide schema names
         # starting with pg_, which are mostly temporary schemas
-        if not word_before_cursor.startswith("pg_"):
-            schema_names = [s for s in schema_names if not s.startswith("pg_")]
+        schema_names = [
+            s for s in schema_names if self.gated_visible(s, word_before_cursor)
+        ]
 
         if suggestion.quoted:
             schema_names = [self.escape_schema(s) for s in schema_names]
@@ -840,13 +943,15 @@ class GSCompleter(Completer):
         return Candidate(item, synonyms=synonyms, prio2=prio2, display=display)
 
     def get_table_matches(self, suggestion, word_before_cursor, alias=False):
-        tables = self.populate_schema_objects(suggestion.schema, "tables")
-        tables.extend(SchemaObject(tbl.name) for tbl in suggestion.local_tables)
+        # 系统 schema 下的表名受闸门控制（输入够长或已写 schema 前缀才提示）
+        schema_filter = None
+        if not suggestion.schema:
+            schema_filter = lambda sch: self.gated_visible(sch, word_before_cursor)
 
-        # Unless we're sure the user really wants them, don't suggest the
-        # pg_catalog tables that are implicitly on the search path
-        if not suggestion.schema and (not word_before_cursor.startswith("pg_")):
-            tables = [t for t in tables if not t.name.startswith("pg_")]
+        tables = self.populate_schema_objects(
+            suggestion.schema, "tables", schema_filter
+        )
+        tables.extend(SchemaObject(tbl.name) for tbl in suggestion.local_tables)
         tables = [self._make_cand(t, alias, suggestion) for t in tables]
         return self.find_matches(word_before_cursor, tables, meta="table")
 
@@ -855,10 +960,13 @@ class GSCompleter(Completer):
         return self.find_matches(word_before_cursor, formats, meta="table format")
 
     def get_view_matches(self, suggestion, word_before_cursor, alias=False):
-        views = self.populate_schema_objects(suggestion.schema, "views")
+        schema_filter = None
+        if not suggestion.schema:
+            schema_filter = lambda sch: self.gated_visible(sch, word_before_cursor)
 
-        if not suggestion.schema and (not word_before_cursor.startswith("pg_")):
-            views = [v for v in views if not v.name.startswith("pg_")]
+        views = self.populate_schema_objects(
+            suggestion.schema, "views", schema_filter
+        )
         views = [self._make_cand(v, alias, suggestion) for v in views]
         return self.find_matches(word_before_cursor, views, meta="view")
 
@@ -1013,7 +1121,7 @@ class GSCompleter(Completer):
     def _maybe_schema(self, schema, parent):
         return None if parent or schema in self.search_path else schema
 
-    def populate_schema_objects(self, schema, obj_type):
+    def populate_schema_objects(self, schema, obj_type, schema_filter=None):
         """Returns a list of SchemaObjects representing tables or views.
 
         :param schema is the schema qualification input by the user (if any)
@@ -1025,6 +1133,7 @@ class GSCompleter(Completer):
                 name=obj, schema=(self._maybe_schema(schema=sch, parent=schema))
             )
             for sch in self._get_schemas(obj_type, schema)
+            if schema_filter is None or schema_filter(sch)
             for obj in self.dbmetadata[obj_type][sch].keys()
         ]
 

@@ -141,6 +141,30 @@ OutputSettings.__new__.__defaults__ = (
 )
 
 
+def _as_list(value):
+    """配置里的列表：逗号分隔字符串或多行值都接受，空值返回 None。"""
+    if not value:
+        return None
+    items = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    out = [str(i).strip() for i in items if str(i).strip()]
+    return out or None
+
+
+def _as_int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_bool(value, default=False):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
 class GsCliQuitError(Exception):
     pass
 
@@ -280,6 +304,12 @@ class GSCli:
             "qualify_columns": c["main"]["qualify_columns"],
             "case_column_headers": c["main"].as_bool("case_column_headers"),
             "search_path_filter": c["main"].as_bool("search_path_filter"),
+            # 系统 schema 闸门（见 gslirc 里的说明）
+            "gated_schemas": _as_list(c["main"].get("gated_schemas")),
+            "gated_min_prefix": _as_int(c["main"].get("gated_min_prefix"), 3),
+            "system_columns_in_all_completions": _as_bool(
+                c["main"].get("system_columns_in_all_completions"), False
+            ),
             "single_connection": single_connection,
             "less_chatty": less_chatty,
             "keyword_casing": keyword_casing,

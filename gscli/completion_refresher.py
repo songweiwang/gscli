@@ -1,8 +1,11 @@
+import logging
 import threading
 import os
 from collections import OrderedDict
 
 from .gscompleter import GSCompleter
+
+_logger = logging.getLogger(__name__)
 
 
 class CompletionRefresher:
@@ -63,33 +66,50 @@ class CompletionRefresher:
         if callable(callbacks):
             callbacks = [callbacks]
 
-        while 1:
-            for refresher in self.refreshers.values():
-                refresher(completer, executor)
-                if self._restart_refresh.is_set():
-                    self._restart_refresh.clear()
+        try:
+            while 1:
+                for name, refresher in self.refreshers.items():
+                    # 每一类单独兜底：某类失败（没权限、表不存在、语法不兼容）
+                    # 只影响它自己，不要让整轮刷新挂掉
+                    try:
+                        refresher(completer, executor)
+                    except Exception as e:
+                        _logger.warning("补全刷新 %s 失败，跳过这一类: %r", name, e)
+                        try:
+                            # 出错的连接会停在 aborted 事务里，后面的查询全废，
+                            # 必须回滚才能继续刷新别的类别
+                            if not settings.get("single_connection") and executor.conn:
+                                executor.conn.rollback()
+                        except Exception:
+                            pass
+                    if self._restart_refresh.is_set():
+                        self._restart_refresh.clear()
+                        break
+                else:
+                    # Break out of while loop if the for loop finishes natually
+                    # without hitting the break statement.
                     break
-            else:
-                # Break out of while loop if the for loop finishes natually
-                # without hitting the break statement.
-                break
 
-            # Start over the refresh from the beginning if the for loop hit the
-            # break statement.
-            continue
+                # Start over the refresh from the beginning if the for loop hit the
+                # break statement.
+                continue
 
-        # Load history into gscompleter so it can learn user preferences
-        n_recent = 100
-        if history:
-            for recent in history.get_strings()[-n_recent:]:
-                completer.extend_query_history(recent, is_init=True)
+            # Load history into gscompleter so it can learn user preferences
+            n_recent = 100
+            if history:
+                for recent in history.get_strings()[-n_recent:]:
+                    completer.extend_query_history(recent, is_init=True)
+        finally:
+            # 回调一定要执行，否则界面会一直停在"Refreshing completions..."
+            for callback in callbacks:
+                try:
+                    callback(completer)
+                except Exception as e:
+                    _logger.warning("补全刷新回调失败: %r", e)
 
-        for callback in callbacks:
-            callback(completer)
-
-        if not settings.get("single_connection") and executor.conn:
-            # close connection established with gsexecute.copy()
-            executor.conn.close()
+            if not settings.get("single_connection") and executor.conn:
+                # close connection established with gsexecute.copy()
+                executor.conn.close()
 
 
 def refresher(name, refreshers=CompletionRefresher.refreshers):

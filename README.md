@@ -186,6 +186,26 @@ mydb       | PostgreSQL (pg)
 - DSN 别名（`[alias_dsn]` 段）
 - SSL 默认参数
 
+### 系统对象补全（`gated_schemas`）
+
+`pg_catalog`、`information_schema`、`sys`、`dbe_perf` 这些系统 schema 里的表、视图、
+函数同样会被加载（所以 `pg_stat_get_*`、`count()`、`pg_class` 都能补全），但它们默认
+**不主动出现在候选里**，避免几千个系统对象把用户自己的表挤下去。规则：
+
+- 输入达到 `gated_min_prefix`（默认 3）个字符才提示；
+- 或者显式写了 schema 前缀（`pg_catalog.`、`sys.`）时无条件提示。
+
+```ini
+# 列表支持 * 通配，用户自己的 schema 不要写进来
+gated_schemas = pg_*, information_schema, dbe_*, blockchain, cstore, db4ai,
+    pkg_service, pkg_util, prvt_ilm, resource_manager, snapshot, sqladvisor, sys
+gated_min_prefix = 3
+# 系统 schema 的列名是否进入“全量补全集合”（只在关闭 Smart Completion 时用到）
+system_columns_in_all_completions = False
+```
+
+用户表的列补全不受影响：列候选只来自当前语句里出现的表。
+
 ## SSL 连接
 
 gscli 支持 GaussDB SSL 连接，详见

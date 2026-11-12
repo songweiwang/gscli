@@ -183,6 +183,14 @@ SSL 模式说明：
 
 配置文件支持自定义：
 
+- 关键字大小写策略、表格式、多行模式、颜色主题
+- DSN 别名（``[alias_dsn]`` 段）
+- 系统对象补全的闸门（``gated_schemas`` / ``gated_min_prefix``）
+
+系统 schema（``pg_catalog`` / ``information_schema`` / ``sys`` / ``dbe_perf`` …）里的
+表、视图、函数会加载但默认不主动出现，输入达到 ``gated_min_prefix``（默认 3）个字符、
+或显式写了 ``schema.`` 前缀时才提示。用户表的列补全不受影响。
+
 * 关键字大小写策略（``keyword_casing``）
 * 表格式（``table_format``）
 * 多行模式（``multi_line``）

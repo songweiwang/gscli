@@ -166,8 +166,7 @@ class GSExecute:
     schemata_query = """
         SELECT  nspname
         FROM    pg_catalog.pg_namespace
-        WHERE   nspname NOT IN ('pg_catalog', 'pg_toast', 'information_schema')
-          AND   nspname NOT LIKE 'pg_%'
+        WHERE   nspname <> 'pg_toast'          -- 纯内部存储
         ORDER BY 1"""
 
     tables_query = """
@@ -565,7 +564,7 @@ class GSExecute:
                     LEFT JOIN pg_catalog.pg_namespace n
                         ON n.oid = c.relnamespace
             WHERE   c.relkind IN ({kind_list})
-              AND   n.nspname NOT IN ('pg_catalog', 'pg_toast', 'information_schema')
+              AND   n.nspname <> 'pg_toast'      -- 纯内部存储，加载无意义
             ORDER BY 1,2;"""
         with self.conn.cursor() as cur:
             cur.execute(query)
@@ -602,8 +601,7 @@ class GSExecute:
                         ON def.adrelid = att.attrelid
                         AND def.adnum = att.attnum
             WHERE   cls.relkind IN ({kind_list})
-                    AND nsp.nspname NOT IN ('pg_catalog', 'pg_toast', 'information_schema')
-                    AND nsp.nspname NOT LIKE 'pg_%'
+                    AND nsp.nspname <> 'pg_toast'   -- 纯内部存储，加载无意义
                     AND NOT att.attisdropped
                     AND att.attnum > 0
             ORDER BY 1, 2, att.attnum"""
@@ -692,14 +690,18 @@ class GSExecute:
                         ON n.oid = p.pronamespace
             LEFT JOIN pg_depend d ON d.objid = p.oid and d.deptype = 'e'
             WHERE p.prorettype::regtype != 'trigger'::regtype
-              AND n.nspname NOT IN ('pg_catalog', 'pg_toast', 'information_schema')
-              AND n.nspname NOT LIKE 'pg_%'
+              AND n.nspname <> 'pg_toast'       -- 纯内部存储
             ORDER BY 1, 2
             """
 
         with self.conn.cursor() as cur:
             try:
                 cur.execute(query)
+            except psycopg2.errors.InsufficientPrivilege:
+                # 没权限查 pg_proc：只丢函数补全，不要中断整轮刷新
+                _logger.warning("没有 pg_proc 的查询权限，跳过函数补全")
+                self.conn.rollback()
+                return
             except psycopg2.ProgrammingError:
                 # Fallback for older GaussDB without prokind
                 query = """
@@ -719,9 +721,15 @@ class GSExecute:
                                 ON n.oid = p.pronamespace
                     LEFT JOIN pg_depend d ON d.objid = p.oid and d.deptype = 'e'
                     WHERE p.prorettype::regtype != 'trigger'::regtype
+                      AND n.nspname <> 'pg_toast'
                     ORDER BY 1, 2
                     """
-                cur.execute(query)
+                try:
+                    cur.execute(query)
+                except psycopg2.errors.InsufficientPrivilege:
+                    _logger.warning("没有 pg_proc 的查询权限，跳过函数补全")
+                    self.conn.rollback()
+                    return
             for row in cur:
                 yield FunctionMetadata(*row)
 
