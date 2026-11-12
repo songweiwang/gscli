@@ -88,8 +88,8 @@ search_path_filter = False
 #   - 输入达到 gated_min_prefix 个字符才提示，或者
 #   - 用户显式写了 schema 前缀（pg_catalog. / sys.）时无条件提示
 # 支持 * 通配。用户自己的 schema 不要写在这里（appcbcbp/cbcbp/public 等）。
-gated_schemas = pg_*, information_schema, dbe_*, blockchain, cstore, db4ai,
-    pkg_service, pkg_util, prvt_ilm, resource_manager, snapshot, sqladvisor, sys
+# 注意：ConfigObj 不支持不带引号的续行，这一项必须写在一行里（或用三引号包裹）。
+gated_schemas = pg_*, information_schema, dbe_*, blockchain, cstore, db4ai, pkg_service, pkg_util, prvt_ilm, resource_manager, snapshot, sqladvisor, sys
 
 # 系统 schema 下的对象需要输入多少个字符才开始提示
 gated_min_prefix = 3

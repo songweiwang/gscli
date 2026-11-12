@@ -1,6 +1,7 @@
 import shutil
 import os
 import platform
+import sys
 from os.path import expanduser, exists, dirname
 import re
 from typing import TextIO
@@ -16,15 +17,32 @@ def config_location():
         return expanduser("~/.config/gscli/")
 
 
+def _load_user_config(path):
+    """解析用户配置；语法错误只告警，不中断启动。
+
+    ConfigObj 对语法很挑（例如不带引号的续行会直接 ParseError），一旦用户手改出
+    这样的行，整个 CLI 就起不来了。这里退化成"忽略用户配置、用默认值"，至少
+    还能连库干活，并把原因打到 stderr。
+    """
+    try:
+        return ConfigObj(expanduser(path), interpolation=False, encoding="utf-8")
+    except Exception as exc:  # ParseError / IOError / UnicodeDecodeError ...
+        sys.stderr.write(
+            "gscli: 配置文件 %s 解析失败，本次忽略该文件、改用默认配置。\n"
+            "       原因: %s\n" % (expanduser(path), exc)
+        )
+        return ConfigObj()
+
+
 def load_config(usr_cfg, def_cfg=None):
     # avoid config merges when possible. For writing, we need an umerged config instance.
     # see https://github.com/dbcli/gscli/issues/1240 and https://github.com/DiffSK/configobj/issues/171
     if def_cfg:
         cfg = ConfigObj()
         cfg.merge(ConfigObj(def_cfg, interpolation=False))
-        cfg.merge(ConfigObj(expanduser(usr_cfg), interpolation=False, encoding="utf-8"))
+        cfg.merge(_load_user_config(usr_cfg))
     else:
-        cfg = ConfigObj(expanduser(usr_cfg), interpolation=False, encoding="utf-8")
+        cfg = _load_user_config(usr_cfg)
     cfg.filename = expanduser(usr_cfg)
     return cfg
 

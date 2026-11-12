@@ -197,8 +197,8 @@ mydb       | PostgreSQL (pg)
 
 ```ini
 # 列表支持 * 通配，用户自己的 schema 不要写进来
-gated_schemas = pg_*, information_schema, dbe_*, blockchain, cstore, db4ai,
-    pkg_service, pkg_util, prvt_ilm, resource_manager, snapshot, sqladvisor, sys
+# 注意：必须写在一行内 —— ConfigObj 不支持不带引号的续行（会 ParseError）
+gated_schemas = pg_*, information_schema, dbe_*, blockchain, cstore, db4ai, pkg_service, pkg_util, prvt_ilm, resource_manager, snapshot, sqladvisor, sys
 gated_min_prefix = 3
 # 系统 schema 的列名是否进入“全量补全集合”（只在关闭 Smart Completion 时用到）
 system_columns_in_all_completions = False
