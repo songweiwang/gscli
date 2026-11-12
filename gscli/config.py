@@ -2,6 +2,7 @@ import shutil
 import os
 import platform
 import sys
+import time
 from os.path import expanduser, exists, dirname
 import re
 from typing import TextIO
@@ -17,21 +18,67 @@ def config_location():
         return expanduser("~/.config/gscli/")
 
 
+_warned_paths = set()
+
+
+def _warn_once(path, exc):
+    """同一个文件只提示一次（配置在一次启动里会被读两遍）。"""
+    path = expanduser(path)
+    if path in _warned_paths:
+        return
+    _warned_paths.add(path)
+    sys.stderr.write(
+        "gscli: 配置文件 %s 解析失败，本次改用默认配置。\n"
+        "       原因: %s\n" % (path, exc)
+    )
+
+
 def _load_user_config(path):
     """解析用户配置；语法错误只告警，不中断启动。
 
-    ConfigObj 对语法很挑（例如不带引号的续行会直接 ParseError），一旦用户手改出
-    这样的行，整个 CLI 就起不来了。这里退化成"忽略用户配置、用默认值"，至少
-    还能连库干活，并把原因打到 stderr。
+    ConfigObj 对语法很挑（例如不带引号的续行会直接 ParseError），一旦手改出这样的
+    行，整个 CLI 就起不来了。这里退化成"忽略这一份、用默认值"，至少还能连库干活。
     """
     try:
         return ConfigObj(expanduser(path), interpolation=False, encoding="utf-8")
     except Exception as exc:  # ParseError / IOError / UnicodeDecodeError ...
-        sys.stderr.write(
-            "gscli: 配置文件 %s 解析失败，本次忽略该文件、改用默认配置。\n"
-            "       原因: %s\n" % (expanduser(path), exc)
-        )
+        _warn_once(path, exc)
         return ConfigObj()
+
+
+def _quarantine_broken(path):
+    """把解析不了的配置改名留档，返回留档路径；改名失败返回 None。
+
+    这么做有两个原因：一是 ConfigObj 的报错对普通用户很难读懂，留着坏文件只会
+    每次启动都崩；二是后面还会用同一个文件做 config_writer，坏文件留着的话，
+    用户存一条命名查询就会把整个配置覆盖成只剩命名查询那一节。
+    """
+    backup = "%s.broken-%s" % (path, time.strftime("%Y%m%d%H%M%S"))
+    try:
+        os.replace(path, backup)
+        return backup
+    except OSError:
+        return None
+
+
+def _check_and_repair(path):
+    """启动前检查用户配置能否解析；坏了就留档并用默认配置重建。"""
+    path = expanduser(path)
+    if not exists(path):
+        return
+    try:
+        ConfigObj(path, interpolation=False, encoding="utf-8")
+    except Exception as exc:
+        backup = _quarantine_broken(path)
+        if backup:
+            sys.stderr.write(
+                "gscli: 配置文件 %s 语法有误，已改名为 %s 并用默认配置重建。\n"
+                "       原因: %s\n"
+                "       如需保留原有设置，可对照留档文件手工修改。\n"
+                % (path, backup, exc)
+            )
+        else:
+            _warn_once(path, exc)
 
 
 def load_config(usr_cfg, def_cfg=None):
@@ -78,6 +125,8 @@ def get_config(gslirc_file=None):
     gslirc_file = get_config_filename(gslirc_file)
 
     default_config = os.path.join(package_root, "gslirc")
+    # 用户配置语法坏掉时先留档再重建，否则整个 CLI 起不来
+    _check_and_repair(gslirc_file)
     write_default_config(default_config, gslirc_file)
 
     return load_config(gslirc_file, default_config)
