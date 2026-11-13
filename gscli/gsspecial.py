@@ -25,6 +25,52 @@ def _sanitize_pattern(pattern):
     return sanitized
 
 
+def _sql_name_pattern(pattern):
+    """把 psql 风格的写法转成锚定正则，返回 (schema_re, name_re)。
+
+    规则与 psql 一致：
+      - 不带引号的字母先转小写（PG 里未加引号的标识符就是小写）
+      - ``*`` -> ``.*``，``?`` -> ``.``
+      - 第一个不在引号里的 ``.`` 是 schema 和名字的分隔
+      - 双引号内的内容原样保留（区分大小写），正则元字符转义
+    """
+    if not pattern:
+        return None, None
+
+    inquotes = False
+    relname = ""
+    schema = None
+    i = 0
+    n = len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == '"':
+            if inquotes and i + 1 < n and pattern[i + 1] == '"':
+                relname += '"'
+                i += 1
+            else:
+                inquotes = not inquotes
+        elif not inquotes and c.isupper():
+            relname += c.lower()
+        elif not inquotes and c == "*":
+            relname += ".*"
+        elif not inquotes and c == "?":
+            relname += "."
+        elif not inquotes and c == ".":
+            schema = relname
+            relname = ""
+        else:
+            # $ 一律当普通字符；引号内的正则元字符要转义
+            if c == "$" or (inquotes and c in "|*+?()[]{}.^\\"):
+                relname += "\\"
+            relname += c
+        i += 1
+
+    relname_re = "^(%s)$" % relname
+    schema_re = "^(%s)$" % schema if schema is not None else None
+    return schema_re, relname_re
+
+
 def _sanitize_identifier(name):
     """Sanitize a SQL identifier (schema/table/column name).
 
@@ -71,6 +117,8 @@ class GSSpecial:
         self.expanded_output = False
         self.auto_expand = False
         self.pager_config = "on"
+        # 当前正在执行的游标：\d 之类的命令要自己查库拼输出，从这儿取
+        self.current_cursor = None
         self._register_builtin_commands()
 
     def register(self, handler, command, syntax, description,
@@ -144,7 +192,7 @@ class GSSpecial:
         # Table description
         self.register(
             self._cmd_describe_table, '\\d', '\\d[+] [pattern]',
-            'Describe table or view.',
+            'Describe table/view/index/sequence (columns, indexes, constraints).',
             arg_type=QUERY,
             aliases=('\\d+',),
         )
@@ -219,8 +267,14 @@ class GSSpecial:
         if cmd is None:
             raise CommandNotFound(sql)
 
-        # Execute the command handler
-        yield from cmd.handler(pattern=arg, verbose='+' in command)
+        # 把游标挂到 self 上供 handler 取用（\d 要自己查库拼索引/约束段落）。
+        # \i 里可能递归调用 execute，所以保存/恢复而不是直接清空。
+        previous = self.current_cursor
+        self.current_cursor = cur
+        try:
+            yield from cmd.handler(pattern=arg, verbose='+' in command)
+        finally:
+            self.current_cursor = previous
 
     # ---- Built-in command handlers ----
 
@@ -442,21 +496,54 @@ class GSSpecial:
             ORDER BY 1"""
         yield (None, None, None, None, query, True, True)
 
-    def _cmd_describe_table(self, pattern="", verbose=False, **_):
-        """Describe a table or view."""
-        if not pattern:
-            # List all tables if no pattern
-            yield from self._cmd_list_tables(verbose=verbose)
-            return
+    # ---- \d：表/视图/索引/序列的完整描述（对齐 psql 的输出形态） ----
 
-        # Column details for a specific table
+    _RELKIND_TITLE = {
+        "r": "Table",
+        "p": "Partitioned table",
+        "f": "Foreign table",
+        "v": "View",
+        "m": "Materialized view",
+        "i": "Index",
+        "I": "Index",
+        "S": "Sequence",
+        "c": "Composite type",
+        "t": "Toast table",
+    }
+
+    def _resolve_relations(self, cur, pattern):
+        """按 psql 的规则解析 \\d 的目标：支持 schema 前缀、* ? 通配、双引号。
+
+        不带 schema 时按 search_path 可见性过滤（psql 也是这个行为）。
+        """
+        schema_re, name_re = _sql_name_pattern(pattern)
+        where, params = [], []
+        if schema_re:
+            where.append("n.nspname OPERATOR(pg_catalog.~) %s")
+            params.append(schema_re)
+        else:
+            where.append("pg_catalog.pg_table_is_visible(c.oid)")
+        if name_re:
+            where.append("c.relname OPERATOR(pg_catalog.~) %s")
+            params.append(name_re)
+        sql = (
+            "SELECT c.oid, n.nspname, c.relname, c.relkind"
+            "  FROM pg_catalog.pg_class c"
+            "  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+            " WHERE " + " AND ".join(where) +
+            " ORDER BY 2, 3"
+        )
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+    def _relation_columns_sql(self, oid, verbose):
         if verbose:
             cols = """
                 a.attname AS "Column",
                 pg_catalog.format_type(a.atttypid, a.atttypmod) AS "Type",
                 CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS "Nullable",
                 COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), '') AS "Default",
-                col_description(a.attrelid, a.attnum) AS "Description"
+                pg_catalog.col_description(a.attrelid, a.attnum) AS "Description"
             """
         else:
             cols = """
@@ -464,22 +551,260 @@ class GSSpecial:
                 pg_catalog.format_type(a.atttypid, a.atttypmod) AS "Type",
                 CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS "Nullable"
             """
-        safe_pattern = _sanitize_identifier(pattern)
-        if not safe_pattern:
-            yield (None, None, None, None,
-                   f"Invalid table name: {pattern}", False, True)
-            return
-        query = f"""
-            SELECT {cols}
+        return """
+            SELECT %s
             FROM pg_catalog.pg_attribute a
-            LEFT JOIN pg_catalog.pg_attrdef ad ON (a.attrelid = ad.adrelid AND a.attnum = ad.adnum)
-            JOIN pg_catalog.pg_class c ON (a.attrelid = c.oid)
-            JOIN pg_catalog.pg_namespace n ON (c.relnamespace = n.oid)
-            WHERE c.relname = '{safe_pattern}'
+            LEFT JOIN pg_catalog.pg_attrdef ad
+                   ON (a.attrelid = ad.adrelid AND a.attnum = ad.adnum)
+            WHERE a.attrelid = %s
               AND a.attnum > 0
               AND NOT a.attisdropped
-            ORDER BY a.attnum"""
-        yield (None, None, None, None, query, True, True)
+            ORDER BY a.attnum""" % (cols, oid)
+
+    def _describe_footer(self, cur, oid, nspname, relname, relkind, verbose):
+        """拼 psql 那段表格后面的文本：索引/约束/外键/被引用/触发器/规则/视图定义。
+
+        每一段单独 try：GaussDB 的系统表跟 PG 不完全一样，某一段查不了就跳过，
+        不能让整个 \\d 挂掉。
+        """
+        out = []
+
+        def run(sql, params=()):
+            cur.execute(sql, params)
+            return cur.fetchall()
+
+        # 索引
+        if relkind not in ("i", "I", "S"):
+            try:
+                rows = run(
+                    """SELECT c2.relname,
+                              i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid,
+                              pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),
+                              pg_catalog.pg_get_constraintdef(con.oid, true),
+                              con.contype, con.condeferrable, con.condeferred
+                         FROM pg_catalog.pg_class c,
+                              pg_catalog.pg_class c2,
+                              pg_catalog.pg_index i
+                         LEFT JOIN pg_catalog.pg_constraint con
+                                ON con.conrelid = i.indrelid
+                               AND con.conindid = i.indexrelid
+                               AND con.contype IN ('p', 'u', 'x')
+                        WHERE c.oid = %s
+                          AND c.oid = i.indrelid
+                          AND i.indexrelid = c2.oid
+                        ORDER BY i.indisprimary DESC, i.indisunique DESC, c2.relname""",
+                    (oid,),
+                )
+                if rows:
+                    out.append("Indexes:")
+                    for (iname, is_pk, is_uniq, is_cluster, is_valid,
+                         indexdef, condef, contype, deferrable, deferred) in rows:
+                        line = '    "%s"' % iname
+                        if contype == "x":
+                            line += " " + (condef or "")
+                        else:
+                            if is_pk:
+                                line += " PRIMARY KEY,"
+                            elif is_uniq:
+                                line += " UNIQUE CONSTRAINT," if contype == "u" else " UNIQUE,"
+                            pos = (indexdef or "").find(" USING ")
+                            line += " " + (indexdef[pos + 7:] if pos >= 0 else (indexdef or ""))
+                            if deferrable:
+                                line += " DEFERRABLE"
+                            if deferred:
+                                line += " INITIALLY DEFERRED"
+                        if is_cluster:
+                            line += " CLUSTER"
+                        if not is_valid:
+                            line += " INVALID"
+                        out.append(line)
+            except Exception as exc:
+                _logger.debug("\\d 取索引失败: %r", exc)
+
+        # CHECK 约束
+        try:
+            rows = run(
+                """SELECT conname, pg_catalog.pg_get_constraintdef(oid, true)
+                     FROM pg_catalog.pg_constraint
+                    WHERE conrelid = %s AND contype = 'c'
+                    ORDER BY conname""",
+                (oid,),
+            )
+            if rows:
+                out.append("Check constraints:")
+                out.extend('    "%s" %s' % (n, d) for n, d in rows)
+        except Exception as exc:
+            _logger.debug("\\d 取 CHECK 约束失败: %r", exc)
+
+        # 外键
+        try:
+            rows = run(
+                """SELECT conname, pg_catalog.pg_get_constraintdef(oid, true)
+                     FROM pg_catalog.pg_constraint
+                    WHERE conrelid = %s AND contype = 'f'
+                    ORDER BY conname""",
+                (oid,),
+            )
+            if rows:
+                out.append("Foreign-key constraints:")
+                out.extend('    "%s" %s' % (n, d) for n, d in rows)
+        except Exception as exc:
+            _logger.debug("\\d 取外键失败: %r", exc)
+
+        # 被谁引用
+        try:
+            rows = run(
+                """SELECT conname,
+                          conrelid::pg_catalog.regclass,
+                          pg_catalog.pg_get_constraintdef(oid, true)
+                     FROM pg_catalog.pg_constraint
+                    WHERE confrelid = %s AND contype = 'f'
+                    ORDER BY conname""",
+                (oid,),
+            )
+            if rows:
+                out.append("Referenced by:")
+                out.extend(
+                    '    TABLE "%s" CONSTRAINT "%s" %s' % (tbl, n, d)
+                    for n, tbl, d in rows
+                )
+        except Exception as exc:
+            _logger.debug("\\d 取引用关系失败: %r", exc)
+
+        # 视图定义
+        if relkind in ("v", "m"):
+            try:
+                rows = run(
+                    "SELECT pg_catalog.pg_get_viewdef(%s, true)", (oid,)
+                )
+                if rows and rows[0][0]:
+                    out.append("View definition:")
+                    for ln in rows[0][0].rstrip().splitlines():
+                        out.append(ln if ln.startswith(" ") else " " + ln)
+            except Exception as exc:
+                _logger.debug("\\d 取视图定义失败: %r", exc)
+
+        # 触发器
+        try:
+            rows = run(
+                """SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled
+                     FROM pg_catalog.pg_trigger t
+                    WHERE t.tgrelid = %s AND NOT t.tgisinternal
+                    ORDER BY 1""",
+                (oid,),
+            )
+            if rows:
+                out.append("Triggers:")
+                for tname, tdef, enabled in rows:
+                    out.append("    %s%s" % (tdef or tname,
+                                             " (disabled)" if enabled == "D" else ""))
+        except Exception as exc:
+            _logger.debug("\\d 取触发器失败: %r", exc)
+
+        # 规则
+        try:
+            rows = run(
+                """SELECT r.rulename, pg_catalog.pg_get_ruledef(r.oid, true)
+                     FROM pg_catalog.pg_rewrite r
+                    WHERE r.ev_class = %s AND r.rulename <> '_RETURN'
+                    ORDER BY 1""",
+                (oid,),
+            )
+            if rows:
+                out.append("Rules:")
+                for rname, rdef in rows:
+                    body = (rdef or "").strip()
+                    prefix = "CREATE RULE %s AS" % rname
+                    if body.startswith(prefix):
+                        body = body[len(prefix):].strip()
+                    out.append('    "%s" AS %s' % (rname, body))
+        except Exception as exc:
+            _logger.debug("\\d 取规则失败: %r", exc)
+
+        # \d+ 才打的属主/注释
+        if verbose:
+            try:
+                rows = run(
+                    """SELECT pg_catalog.pg_get_userbyid(c.relowner),
+                              pg_catalog.obj_description(c.oid, 'pg_class')
+                         FROM pg_catalog.pg_class c WHERE c.oid = %s""",
+                    (oid,),
+                )
+                if rows:
+                    owner, desc = rows[0]
+                    out.append("Owner: %s" % (owner or ""))
+                    if desc:
+                        out.append("Description: %s" % desc)
+            except Exception as exc:
+                _logger.debug("\\d 取属主失败: %r", exc)
+
+        return "\n".join(out)
+
+    def _cmd_describe_table(self, pattern="", verbose=False, **_):
+        """描述表/视图/索引/序列：列信息 + 索引/约束/外键/触发器/视图定义。
+
+        输出形态对齐 psql：先一张列表格，再一段文本（psql 也是这么打的）。
+        """
+        if not pattern:
+            # 不带参数：列出所有表（与 psql 的 \d 一致）
+            yield from self._cmd_list_tables(verbose=verbose)
+            return
+
+        cur = getattr(self, "current_cursor", None)
+        if cur is None or cur.connection is None:
+            yield (None, None, None,
+                   "\\d 需要一个可用连接（当前没有游标）", "", False, True)
+            return
+
+        try:
+            relations = self._resolve_relations(cur, pattern)
+        except Exception as exc:
+            yield (None, None, None,
+                   "解析对象名失败：%s" % exc, "", False, True)
+            return
+
+        if not relations:
+            yield (None, None, None,
+                   'Did not find any relation named "%s".' % pattern, "", False, True)
+            return
+
+        # 单独开一个游标取附加信息，避免和 executor 复用的那个游标互相干扰
+        aux = cur.connection.cursor()
+        try:
+            first = True
+            for oid, nspname, relname, relkind in relations:
+                title = '%s "%s.%s"' % (
+                    self._RELKIND_TITLE.get(relkind, "Relation"), nspname, relname
+                )
+                if not first:
+                    title = "\n" + title
+                first = False
+
+                if relkind in ("i", "I"):
+                    # 索引：psql 只打定义，不列“列”
+                    try:
+                        aux.execute(
+                            "SELECT pg_catalog.pg_get_indexdef(%s, 0, true)", (oid,)
+                        )
+                        indexdef = (aux.fetchone() or [""])[0]
+                    except Exception:
+                        indexdef = ""
+                    yield (title, None, None, indexdef, "", True, True)
+                    continue
+
+                yield (title, None, None, None,
+                       self._relation_columns_sql(oid, verbose), True, True)
+
+                footer = self._describe_footer(
+                    aux, oid, nspname, relname, relkind, verbose
+                )
+                if footer:
+                    yield (None, None, None, footer, "", True, True)
+        finally:
+            try:
+                aux.close()
+            except Exception:
+                pass
 
     def _cmd_gaussdb_version(self, **_):
         """Show GaussDB version info."""
@@ -574,13 +899,14 @@ class GSSpecial:
     def _cmd_distribution(self, pattern="", **_):
         """Show table distribution info."""
         if not pattern:
-            yield (None, None, None, None,
-                   "Please specify a table name: \\dist tablename", True, True)
+            # 这类"提示文本"必须放 status 位（第 4 个），放第 5 个会被当 SQL 发给数据库
+            yield (None, None, None,
+                   "请指定表名：\\dist <表名>", "", False, True)
             return
         safe_pattern = _sanitize_identifier(pattern)
         if not safe_pattern:
-            yield (None, None, None, None,
-                   f"Invalid table name: {pattern}", False, True)
+            yield (None, None, None,
+                   "表名不合法：%s（只允许字母、数字、下划线）" % pattern, "", False, True)
             return
         query = f"""
             SELECT
