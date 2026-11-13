@@ -244,10 +244,15 @@ def _split_multiple_statements(full_text, text_before_cursor, parsed):
 
 SPECIALS_SUGGESTION = {
     "dT": Datatype,
+    "dD": Datatype,      # domain 也是一种类型
     "df": Function,
     "dt": Table,
     "dv": View,
+    "dm": View,          # 物化视图在 dbmetadata 里归到 views
+    "di": Table,         # 索引名没单独建模，只能用表名近似（索引名通常以表名开头）
     "sf": Function,
+    "ef": Function,      # \ef 后面跟函数名
+    "ev": View,          # \ev 后面跟视图名
 }
 
 
@@ -280,8 +285,8 @@ def suggest_special(text):
     else:
         schema = None
 
-    if cmd[1:] == "d":
-        # \d can describe tables or views
+    if cmd[1:] in ("d", "dp", "z"):
+        # \d / \dp / \z 都能跟表或视图名（\z 是 \dp 的别名）
         if schema:
             return (Table(schema=schema), View(schema=schema))
         else:
