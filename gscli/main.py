@@ -439,11 +439,43 @@ class GSCli:
             "Change the table format used to output results",
         )
 
+        # 运行时开关（与 gslirc 里的对应项等价）
+        self.gsspecial.register(
+            self.toggle_timing,
+            "\\timing", "\\timing",
+            "Toggle timing of commands.",
+            arg_type=NO_QUERY,
+        )
+        self.gsspecial.register(
+            self.change_pager,
+            "\\pager", "\\pager [on|off|always|long]",
+            "Control pagination of query results.",
+            arg_type=NO_QUERY,
+        )
+        self.gsspecial.register(
+            self.change_pset,
+            "\\pset", "\\pset [key [value]]",
+            "Set output options (format, null, expanded, pager).",
+            arg_type=NO_QUERY,
+        )
+
         # Editor command (handled interactively by handle_editor_command)
         self.gsspecial.register(
             self._cmd_editor_help,
             "\\e", "\\e [filename]",
             "Edit query or file in external editor.",
+            arg_type=NO_QUERY,
+        )
+        self.gsspecial.register(
+            self._cmd_editor_help,
+            "\\ef", "\\ef [funcname]",
+            "Edit a function definition in external editor.",
+            arg_type=NO_QUERY,
+        )
+        self.gsspecial.register(
+            self._cmd_editor_help,
+            "\\ev", "\\ev [viewname]",
+            "Edit a view definition in external editor.",
             arg_type=NO_QUERY,
         )
         # Watch command (handled interactively by handle_watch_command)
@@ -577,6 +609,99 @@ class GSCli:
                 out.append("%s: Not Found." % name)
         yield (None, None, None, "\n".join(out))
 
+    def toggle_timing(self, **_):
+        """\\timing：开关每条语句的耗时显示。"""
+        self.gsspecial.timing_enabled = not self.gsspecial.timing_enabled
+        yield (None, None, None,
+               "Timing is %s." % ("on" if self.gsspecial.timing_enabled else "off"))
+
+    def change_pager(self, pattern="", **_):
+        """\\pager [on|off|always|long]：分页策略。"""
+        arg = (pattern or "").strip().lower()
+        current = self.gsspecial.pager_config
+        if not arg:
+            label = {"on": "always", "long": "for long output", "off": "off"}.get(
+                current, current
+            )
+            yield (None, None, None, "Pager is %s." % label)
+            return
+        mapping = {
+            "on": "on", "always": "on",
+            "off": "off",
+            "long": "long",
+        }
+        if arg not in mapping:
+            yield (None, None, None,
+                   "\\pager: 只接受 on / off / always / long，当前是 %s" % current)
+            return
+        self.gsspecial.pager_config = mapping[arg]
+        yield (None, None, None, "Pager is %s." % arg)
+
+    def change_pset(self, pattern="", **_):
+        """\\pset：运行时改输出选项（format / null / expanded / pager）。"""
+        parts = (pattern or "").split(None, 1)
+        if not parts:
+            yield (None, None, None, "\n".join([
+                "Current settings:",
+                "    format    %s" % self.table_format,
+                "    null      %s" % self.null_string,
+                "    expanded  %s" % ("on" if self.gsspecial.expanded_output else "off"),
+                "    pager     %s" % self.gsspecial.pager_config,
+                "    timing    %s" % ("on" if self.gsspecial.timing_enabled else "off"),
+            ]))
+            return
+
+        key = parts[0].lower()
+        value = parts[1].strip() if len(parts) > 1 else ""
+
+        if key in ("format", "table_format"):
+            if not value:
+                yield (None, None, None, "format is %s" % self.table_format)
+                return
+            allowed = TabularOutputFormatter().supported_formats
+            if value not in allowed:
+                yield (None, None, None,
+                       "无法识别的格式 %s，可选：%s" % (value, ", ".join(allowed)))
+                return
+            self.table_format = value
+            yield (None, None, None, "format is %s" % value)
+            return
+
+        if key == "null":
+            if not value:
+                yield (None, None, None, "null is %s" % self.null_string)
+                return
+            self.null_string = value
+            yield (None, None, None, "null is %s" % value)
+            return
+
+        if key == "expanded":
+            state = value.lower() in ("on", "true", "1", "yes")
+            if value.lower() in ("off", "false", "0", "no"):
+                state = False
+            elif not value:
+                yield (None, None, None,
+                       "expanded is %s" % ("on" if self.gsspecial.expanded_output else "off"))
+                return
+            self.gsspecial.expanded_output = state
+            yield (None, None, None, "expanded display is %s" % ("on" if state else "off"))
+            return
+
+        if key == "pager":
+            yield from self.change_pager(pattern=value)
+            return
+
+        if key == "timing":
+            want = value.lower() in ("on", "true", "1", "yes")
+            if value.lower() in ("off", "false", "0", "no"):
+                want = False
+            self.gsspecial.timing_enabled = want
+            yield (None, None, None, "Timing is %s." % ("on" if want else "off"))
+            return
+
+        yield (None, None, None,
+               "\\pset: 不认识的项 %s（支持 format / null / expanded / pager / timing）" % key)
+
     def change_table_format(self, pattern, **_):
         try:
             if pattern not in TabularOutputFormatter().supported_formats:
@@ -679,19 +804,60 @@ class GSCli:
 
     @staticmethod
     def _editor_command(text):
-        """Check if text starts with \\e (external editor command).
+        """判断是不是外部编辑器命令：\\e / \\ef / \\ev。
 
-        Must check that the next character after \\e is not alphabetic,
-        to avoid false-matching commands like \\encoding.
+        \\e 后面必须不是字母，否则 \\encoding 之类会被误判；
+        \\ef / \\ev 后面只能是空白或行尾。
         """
         if not text:
             return None
         stripped = text.strip()
-        if stripped.startswith('\\e'):
+        for cmd in ("\\ef", "\\ev"):
+            if stripped == cmd or stripped.startswith(cmd + " "):
+                return cmd
+        if stripped.startswith("\\e"):
             rest = stripped[2:]
             if not rest or not rest[0].isalpha():
-                return '\\e'
+                return "\\e"
         return None
+
+    def _fetch_definition(self, kind, name):
+        """取 \\ef / \\ev 目标对象的定义，作为编辑器里的初始内容。"""
+        if not name:
+            click.secho("\\ef/\\ev 需要对象名，例如 \\ef my_func", err=True, fg="red")
+            return ""
+        try:
+            with self.gsexecute.conn.cursor() as cur:
+                if kind == "\\ef":
+                    cast = ("pg_catalog.regprocedure" if "(" in name
+                            else "pg_catalog.regproc")
+                    cur.execute("SELECT %s::" + cast + "::pg_catalog.oid", (name,))
+                    row = cur.fetchone()
+                    if not row or not row[0]:
+                        click.secho('找不到函数 "%s"' % name, err=True, fg="red")
+                        return ""
+                    cur.execute(
+                        "SELECT pg_catalog.pg_get_functiondef(%s)", (row[0],)
+                    )
+                    row = cur.fetchone()
+                    return (row[0] or "") if row else ""
+
+                cur.execute(
+                    "SELECT %s::pg_catalog.regclass::pg_catalog.oid", (name,)
+                )
+                row = cur.fetchone()
+                if not row or not row[0]:
+                    click.secho('找不到视图 "%s"' % name, err=True, fg="red")
+                    return ""
+                cur.execute(
+                    "SELECT pg_catalog.pg_get_viewdef(%s, true)", (row[0],)
+                )
+                row = cur.fetchone()
+                body = (row[0] or "") if row else ""
+                return "CREATE OR REPLACE VIEW %s AS\n%s" % (name, body)
+        except Exception as exc:
+            click.secho("取定义失败：%s" % exc, err=True, fg="red")
+            return ""
 
     @staticmethod
     def _get_editor_filename(text):
@@ -1052,9 +1218,16 @@ class GSCli:
         """
         editor_command = self._editor_command(text)
         while editor_command:
-            filename = self._get_editor_filename(text)
-            query = self._get_editor_query(text) or self.get_last_query()
-            sql, message = self._open_external_editor(filename, sql=query)
+            if editor_command in ("\\ef", "\\ev"):
+                # \ef / \ev：参数是函数/视图名，先把定义取回来当初始内容
+                parts = text.strip().split(None, 1)
+                target = parts[1].strip() if len(parts) > 1 else ""
+                filename = None
+                sql = self._fetch_definition(editor_command, target)
+            else:
+                filename = self._get_editor_filename(text)
+                sql = self._get_editor_query(text) or self.get_last_query()
+            sql, message = self._open_external_editor(filename, sql=sql)
             if message:
                 # Something went wrong. Raise an exception and bail.
                 raise RuntimeError(message)
