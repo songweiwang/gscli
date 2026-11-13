@@ -10,12 +10,15 @@ from .parseutils.ctes import isolate_query_ctes
 def parse_special_command(text):
     """Parse a backslash command into (command, separator, argument).
     Example: '\\dt public.' -> ('\\dt', ' ', 'public.')
+
+    命令里的 ``+`` 要剥掉（\\d+ / \\dt+ 的参数补全与 \\d / \\dt 完全一样），
+    否则 \\d+ 会落到"未知命令"分支，只能提示关键字。
     """
     text = text.strip()
     if not text.startswith('\\'):
         return text, '', ''
     parts = text.split(None, 1)
-    cmd = parts[0]
+    cmd = parts[0].replace('+', '')
     arg = parts[1] if len(parts) > 1 else ''
     return cmd, ' ', arg
 
