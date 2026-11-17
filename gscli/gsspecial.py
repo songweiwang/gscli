@@ -347,55 +347,71 @@ class GSSpecial:
             ORDER BY 1"""
         yield (None, None, None, None, query, True, True)
 
-    def _cmd_list_tables(self, pattern="", verbose=False, **_):
-        """List tables matching pattern."""
-        schema_filter = ""
-        name_filter = ""
-        if '.' in pattern:
-            schema_filter, name_filter = pattern.split('.', 1)
-        elif pattern:
-            name_filter = pattern
+    # psql/pgcli 的 relkind -> Type 文案（\d 系列的 Type 列）
+    _RELKIND_LABEL = {
+        "r": "table",
+        "p": "partitioned table",
+        "v": "view",
+        "m": "materialized view",
+        "i": "index",
+        "S": "sequence",
+        "s": "special",
+        "f": "foreign table",
+    }
 
+    @staticmethod
+    def _sql_literal(text):
+        return "'%s'" % str(text).replace("'", "''")
+
+    def _list_objects(self, kinds, pattern="", verbose=False):
+        """\\dt / \\dv / \\dm / \\ds / \\d 共用的列表查询（对齐 pgspecial.list_objects）。
+
+        - 列固定为 Schema / Name / Type / Owner，`+` 追加 Size / Description
+        - pattern 走 psql 规则（schema.表、`*` `?` 通配、双引号保留大小写），
+          不再用 ILIKE，和 \\d 的解析保持一致
+        """
+        schema_re, name_re = _sql_name_pattern(pattern)
+
+        verbose_cols = ""
         if verbose:
-            cols = """
-                c.relname AS "Name",
-                pg_catalog.pg_get_userbyid(c.relowner) AS "Owner",
-                CASE c.relkind
-                    WHEN 'r' THEN 'table'
-                    WHEN 'p' THEN 'partitioned table'
-                    WHEN 'f' THEN 'foreign table'
-                END AS "Type",
+            verbose_cols = (""",
                 pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) AS "Size",
-                pg_catalog.obj_description(c.oid, 'pg_class') AS "Description"
-            """
-        else:
-            cols = """
-                n.nspname AS "Schema",
-                c.relname AS "Name",
-                CASE c.relkind
-                    WHEN 'r' THEN 'table'
-                    WHEN 'p' THEN 'partitioned table'
-                    WHEN 'f' THEN 'foreign table'
-                END AS "Type"
-            """
+                pg_catalog.obj_description(c.oid, 'pg_class') AS "Description" """)
 
-        query = f"""
-            SELECT {cols}
+        cases = " ".join(
+            "WHEN '%s' THEN '%s'" % (k, self._RELKIND_LABEL[k])
+            for k in kinds
+            if k in self._RELKIND_LABEL
+        )
+        sql = """
+            SELECT n.nspname AS "Schema",
+                   c.relname AS "Name",
+                   CASE c.relkind %s END AS "Type",
+                   pg_catalog.pg_get_userbyid(c.relowner) AS "Owner"%s
             FROM pg_catalog.pg_class c
             LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relkind IN ('r', 'p', 'f')
-              AND n.nspname <> 'pg_catalog'
-              AND n.nspname <> 'information_schema'
-              AND pg_catalog.pg_table_is_visible(c.oid)
-        """
-        safe_name = _sanitize_pattern(name_filter) if name_filter else None
-        safe_schema = _sanitize_identifier(schema_filter) if schema_filter else None
-        if safe_name:
-            query += f" AND c.relname ILIKE '{safe_name}'"
-        if safe_schema:
-            query += f" AND n.nspname = '{safe_schema}'"
-        query += " ORDER BY 1, 2"
-        yield (None, None, None, None, query, True, True)
+            WHERE c.relkind IN (%s)""" % (
+            cases,
+            verbose_cols,
+            ", ".join("'%s'" % k for k in kinds),
+        )
+
+        if schema_re:
+            sql += " AND n.nspname OPERATOR(pg_catalog.~) %s" % self._sql_literal(schema_re)
+        else:
+            # 和 pgspecial 一致：不带 schema 时只看 search_path 可见的，排除系统 schema
+            sql += ("\n              AND n.nspname <> 'pg_catalog'"
+                    "\n              AND n.nspname <> 'information_schema'"
+                    "\n              AND n.nspname !~ '^pg_toast'"
+                    "\n              AND pg_catalog.pg_table_is_visible(c.oid)")
+        if name_re:
+            sql += " AND c.relname OPERATOR(pg_catalog.~) %s" % self._sql_literal(name_re)
+        sql += "\n            ORDER BY 1, 2"
+        yield (None, None, None, None, sql, True, True)
+
+    def _cmd_list_tables(self, pattern="", verbose=False, **_):
+        """\\dt：普通表 + 分区表（外部表归 \\dE，与 psql/pgcli 一致）。"""
+        yield from self._list_objects(("r", "p"), pattern, verbose)
 
     def _cmd_list_indexes(self, pattern="", verbose=False, **_):
         """List indexes."""
@@ -433,61 +449,12 @@ class GSSpecial:
         yield (None, None, None, None, query, True, True)
 
     def _cmd_list_views(self, pattern="", verbose=False, **_):
-        """List views."""
-        if verbose:
-            cols = """
-                n.nspname AS "Schema",
-                c.relname AS "Name",
-                pg_catalog.pg_get_userbyid(c.relowner) AS "Owner",
-                pg_catalog.obj_description(c.oid, 'pg_class') AS "Description"
-            """
-        else:
-            cols = """
-                n.nspname AS "Schema",
-                c.relname AS "Name"
-            """
-        query = f"""
-            SELECT {cols}
-            FROM pg_catalog.pg_class c
-            LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relkind IN ('v', 'm')
-              AND n.nspname <> 'pg_catalog'
-              AND n.nspname <> 'information_schema'
-              AND pg_catalog.pg_table_is_visible(c.oid)
-        """
-        safe_pattern = _sanitize_pattern(pattern) if pattern else None
-        if safe_pattern:
-            query += f" AND c.relname ILIKE '{safe_pattern}'"
-        query += " ORDER BY 1, 2"
-        yield (None, None, None, None, query, True, True)
+        """\\dv：视图（物化视图由 \\dm 列，与 psql/pgcli 一致）。"""
+        yield from self._list_objects(("v", "s"), pattern, verbose)
 
     def _cmd_list_sequences(self, pattern="", verbose=False, **_):
-        """List sequences."""
-        if verbose:
-            cols = """
-                n.nspname AS "Schema",
-                c.relname AS "Name",
-                pg_catalog.pg_get_userbyid(c.relowner) AS "Owner"
-            """
-        else:
-            cols = """
-                n.nspname AS "Schema",
-                c.relname AS "Name"
-            """
-        query = f"""
-            SELECT {cols}
-            FROM pg_catalog.pg_class c
-            LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relkind = 'S'
-              AND n.nspname <> 'pg_catalog'
-              AND n.nspname <> 'information_schema'
-              AND pg_catalog.pg_table_is_visible(c.oid)
-        """
-        safe_pattern = _sanitize_pattern(pattern) if pattern else None
-        if safe_pattern:
-            query += f" AND c.relname ILIKE '{safe_pattern}'"
-        query += " ORDER BY 1, 2"
-        yield (None, None, None, None, query, True, True)
+        """\\ds：序列。"""
+        yield from self._list_objects(("S", "s"), pattern, verbose)
 
     def _cmd_list_functions(self, pattern="", verbose=False, **_):
         """List functions."""
@@ -611,30 +578,7 @@ class GSSpecial:
 
     def _cmd_list_matviews(self, pattern="", verbose=False, **_):
         r"""\dm：物化视图。"""
-        if verbose:
-            cols = """
-                n.nspname AS "Schema",
-                c.relname AS "Name",
-                pg_catalog.pg_get_userbyid(c.relowner) AS "Owner",
-                pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) AS "Size",
-                pg_catalog.obj_description(c.oid, 'pg_class') AS "Description\""""
-        else:
-            cols = """
-                n.nspname AS "Schema",
-                c.relname AS "Name",
-                pg_catalog.pg_get_userbyid(c.relowner) AS "Owner\""""
-        query = """
-            SELECT %s
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relkind = 'm'
-              AND n.nspname <> 'pg_catalog'
-              AND n.nspname <> 'information_schema'""" % cols
-        safe = _sanitize_pattern(pattern) if pattern else None
-        if safe:
-            query += " AND c.relname ILIKE '%s'" % safe
-        query += " ORDER BY 1, 2"
-        yield (None, None, None, None, query, True, True)
+        yield from self._list_objects(("m", "s"), pattern, verbose)
 
     def _cmd_list_types(self, pattern="", verbose=False, **_):
         r"""\dT：数据类型（不含数组类型）。"""
@@ -1191,8 +1135,10 @@ class GSSpecial:
         输出形态对齐 psql：先一张列表格，再一段文本（psql 也是这么打的）。
         """
         if not pattern:
-            # 不带参数：列出所有表（与 psql 的 \d 一致）
-            yield from self._cmd_list_tables(verbose=verbose)
+            # 不带参数：和 psql/pgcli 的 \d 一致，列出表/分区表/视图/物化视图/序列/外部表
+            yield from self._list_objects(
+                ("r", "p", "v", "m", "S", "f"), pattern="", verbose=verbose
+            )
             return
 
         cur = getattr(self, "current_cursor", None)
