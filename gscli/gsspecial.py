@@ -7,6 +7,7 @@ plus GaussDB-specific schemas (dbe_perf, sys, etc.).
 
 import logging
 import re
+import subprocess
 from collections import OrderedDict
 
 
@@ -119,6 +120,8 @@ class GSSpecial:
         self.pager_config = "on"
         # 当前正在执行的游标：\d 之类的命令要自己查库拼输出，从这儿取
         self.current_cursor = None
+        # pg_partition 是不是 GaussDB 那套（有 parentid），首次 \d/\dt 时探测后缓存
+        self._part_capable = None
         self._register_builtin_commands()
 
     def register(self, handler, command, syntax, description,
@@ -134,6 +137,12 @@ class GSSpecial:
 
     def _register_builtin_commands(self):
         """Register built-in GaussDB backslash commands."""
+        # 本机 shell 命令（psql 的 \!），直接继承终端，交互式命令也能用
+        self.register(
+            self._cmd_shell, '\\!', '\\! [command]',
+            'Execute a shell command on the local machine.',
+            arg_type=QUERY,
+        )
         # Database info
         self.register(
             self._cmd_list_databases, '\\l', '\\l',
@@ -275,7 +284,7 @@ class GSSpecial:
         # GaussDB-specific: performance stats
         self.register(
             self._cmd_perf_stats, '\\perf', '\\perf',
-            'Show basic performance statistics from dbe_perf.',
+            'Show cumulative performance statistics for the current database (pg_stat_database).',
             arg_type=NO_QUERY,
         )
         # GaussDB-specific: workload info
@@ -284,10 +293,37 @@ class GSSpecial:
             'Show workload group and resource pool information.',
             arg_type=NO_QUERY,
         )
-        # GaussDB-specific: distribution info
+        # 性能诊断：全部走 pg_catalog 原生视图，不依赖 dbe_perf 权限
+        # （生产账号通常没有 sysadmin/monadmin，statement_history 也查不了）
+        self.register(
+            self._cmd_slow, '\\slow', '\\slow [seconds]',
+            'Show running statements slower than N seconds (default 1).',
+            arg_type=NO_QUERY,
+        )
+        self.register(
+            self._cmd_xact, '\\xact', '\\xact',
+            'Show transactions running longer than 1 minute.',
+            arg_type=NO_QUERY,
+        )
+        self.register(
+            self._cmd_lock, '\\lock', '\\lock',
+            'Show lock waits with blocking session details.',
+            arg_type=NO_QUERY,
+        )
+        self.register(
+            self._cmd_tablestat, '\\tablestat', '\\tablestat',
+            'Show table scan statistics, top 20 by sequential scans.',
+            arg_type=NO_QUERY,
+        )
+        self.register(
+            self._cmd_idxstat, '\\idxstat', '\\idxstat',
+            'Show unused non-unique indexes (idx_scan = 0).',
+            arg_type=NO_QUERY,
+        )
+        # 表信息与占用大小（集中式部署没有分布/分片概念，只给元信息与体积）
         self.register(
             self._cmd_distribution, '\\dist', '\\dist [table]',
-            'Show table distribution/sharding information.',
+            'Show table schema, type and size.',
             arg_type=QUERY,
         )
         # Encoding
@@ -336,6 +372,24 @@ class GSSpecial:
 
     # ---- Built-in command handlers ----
 
+    def _cmd_shell(self, pattern="", **_):
+        """\\!：在本机执行 shell 命令（与 psql 一致）。
+
+        用标准库 subprocess，不引入额外依赖；子进程直接继承 stdin/stdout/stderr，
+        所以 less / vim 这类交互式命令也能正常用。
+        """
+        command = (pattern or "").strip()
+        if not command:
+            yield (None, None, None, "\\!: 缺少要执行的命令，用法：\\! <shell command>")
+            return
+        try:
+            returncode = subprocess.call(command, shell=True)
+        except OSError as exc:
+            yield (None, None, None, "\\!: 执行失败：%s" % exc)
+            return
+        if returncode:
+            yield (None, None, None, "\\!: 命令退出码 %d" % returncode)
+
     def _cmd_list_databases(self, pattern="", **_):
         """List all databases."""
         query = """
@@ -363,6 +417,36 @@ class GSSpecial:
     def _sql_literal(text):
         return "'%s'" % str(text).replace("'", "''")
 
+    def _gaussdb_partition_capable(self):
+        """当前库的 pg_partition 是不是 GaussDB 那套（有 parentid 列）。
+
+        纯 PG 10+ 的 pg_partition 是 pg_class 的继承表，只有 parttype，**没有 parentid**，
+        分区关系走 pg_inherits，所以拿 parentid 当判据。探测结果缓存在实例上。
+        没有可用连接（还没连上库）时不缓存，等下次再说。
+        """
+        cached = getattr(self, "_part_capable", None)
+        if cached is not None:
+            return cached
+        cur = getattr(self, "current_cursor", None)
+        if cur is None or getattr(cur, "connection", None) is None:
+            return False
+        probe = None
+        ok = False
+        try:
+            probe = cur.connection.cursor()
+            probe.execute("SELECT oid, parentid FROM pg_catalog.pg_partition LIMIT 0")
+            ok = True
+        except Exception as exc:
+            _logger.debug("探测 pg_partition.parentid 失败: %r", exc)
+        finally:
+            if probe is not None:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+        self._part_capable = ok
+        return ok
+
     def _list_objects(self, kinds, pattern="", verbose=False):
         """\\dt / \\dv / \\dm / \\ds / \\d 共用的列表查询（对齐 pgspecial.list_objects）。
 
@@ -378,11 +462,23 @@ class GSSpecial:
                 pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) AS "Size",
                 pg_catalog.obj_description(c.oid, 'pg_class') AS "Description" """)
 
-        cases = " ".join(
-            "WHEN '%s' THEN '%s'" % (k, self._RELKIND_LABEL[k])
-            for k in kinds
-            if k in self._RELKIND_LABEL
-        )
+        # GaussDB 的分区表 relkind 也是 'r'，单看 relkind 会一律标成 table，
+        # 借 pg_partition 再分一次（纯 PG 没这列，探测不到就用原来的文案）
+        split_r = "r" in kinds and self._gaussdb_partition_capable()
+        cases = []
+        for k in kinds:
+            if k not in self._RELKIND_LABEL:
+                continue
+            if k == "r" and split_r:
+                cases.append(
+                    "WHEN 'r' THEN CASE WHEN EXISTS ("
+                    "SELECT 1 FROM pg_catalog.pg_partition pt"
+                    " WHERE pt.parentid = c.oid AND pt.parttype = 'r')"
+                    " THEN 'partitioned table' ELSE 'table' END"
+                )
+            else:
+                cases.append("WHEN '%s' THEN '%s'" % (k, self._RELKIND_LABEL[k]))
+        cases = " ".join(cases)
         sql = """
             SELECT n.nspname AS "Schema",
                    c.relname AS "Name",
@@ -790,6 +886,36 @@ class GSSpecial:
         cur.execute(sql, params)
         return cur.fetchall()
 
+    def _mark_partitioned(self, cur, relations):
+        """GaussDB：把 pg_partition 里的分区表（parttype='r'）标回 relkind='p'。
+
+        PG 10+ 用 pg_class.relkind='p' 表示分区表，但 GaussDB 的分区表在 pg_class 里
+        仍是普通表 'r'（实测 GaussDB Kernel 507 就是 'r'），分区信息在 pg_partition：
+        parttype='r' 那一行代表分区表本体，**parentid 才是表的 oid**。
+        不补这一步，\\d 会把分区表当普通表，Partition key / Partitions 都出不来。
+        查不了（纯 PG 或权限不足）就原样返回，不影响原有行为。
+        """
+        oids = [r[0] for r in relations if r[3] == "r"]
+        if not oids:
+            return relations
+        try:
+            cur.execute(
+                "SELECT parentid FROM pg_catalog.pg_partition"
+                " WHERE parttype = 'r' AND parentid IN (%s)"
+                % ", ".join(["%s"] * len(oids)),
+                oids,
+            )
+            marked = {row[0] for row in cur.fetchall()}
+        except Exception as exc:
+            _logger.debug("\\d 识别分区表失败: %r", exc)
+            return relations
+        if not marked:
+            return relations
+        return [
+            (oid, ns, rn, "p" if oid in marked else rk)
+            for oid, ns, rn, rk in relations
+        ]
+
     def _relation_columns_sql(self, oid, verbose, server_version=0):
         r"""表的列清单。
 
@@ -854,6 +980,220 @@ class GSSpecial:
             self._quote_ident(nspname), self._quote_ident(relname), oid
         )
 
+    # GaussDB pg_partition.partstrategy -> psql 的分区类型文案
+    _PARTSTRATEGY_LABEL = {
+        "r": "RANGE",
+        "i": "RANGE",     # interval 分区本质也是 range，后面跟 INTERVAL (...)
+        "v": "VALUES",
+        "l": "LIST",
+        "a": "LIST",      # 自动扩展的 list 分区
+        "h": "HASH",
+    }
+
+    @staticmethod
+    def _ident(name):
+        """按 psql 的规则给标识符加引号：只有大小写/特殊字符才需要引。"""
+        text = str(name)
+        if re.match(r"^[a-z_][a-z0-9_]*$", text):
+            return text
+        return '"%s"' % text.replace('"', '""')
+
+    @staticmethod
+    def _text_array(value):
+        """解析 text[] 的文本形态：'{a,b}' -> ['a', 'b']，裸 NULL 元素 -> None。
+
+        GaussDB 把 range 分区的上边界放在 boundaries 里，最后那档 MAXVALUE 是 NULL 元素。
+        """
+        text = str(value or "").strip()
+        if text.startswith("{") and text.endswith("}"):
+            text = text[1:-1]
+        if not text:
+            return []
+        items, buf, quoted, in_quote = [], [], False, False
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if in_quote:
+                if ch == '"':
+                    if i + 1 < len(text) and text[i + 1] == '"':
+                        buf.append('"')
+                        i += 1
+                    else:
+                        in_quote = False
+                else:
+                    buf.append(ch)
+            elif ch == '"':
+                in_quote = True
+                quoted = True
+            elif ch == ",":
+                items.append(("".join(buf), quoted))
+                buf, quoted = [], False
+            else:
+                buf.append(ch)
+            i += 1
+        items.append(("".join(buf), quoted))
+        return [None if (not was_quoted and v == "NULL") else v for v, was_quoted in items]
+
+    @staticmethod
+    def _bound_literal(value):
+        """边界值 -> psql 风格字面量：数字裸写，其余加单引号，None 表示 MAXVALUE。"""
+        if value is None:
+            return "MAXVALUE"
+        text = str(value)
+        if re.match(r"^-?\d+(\.\d+)?$", text):
+            return text
+        return "'%s'" % text.replace("'", "''")
+
+    def _gaussdb_partkey(self, cur, oid):
+        """GaussDB 没有 pg_get_partkeydef，从 pg_partition 拼出 "RANGE (col)"。
+
+        注意 GaussDB 的 pg_partition 是 pg_class 的继承表，但每行的 oid 是
+        pg_partition 自己的流水号，**关系 oid 在 parentid 上**（分区表本体那行
+        parentid 指向自己）。所以这里按 parentid 定位，查列名也按表的 oid。
+
+        partkey 是分区键列号的 int2vector，取文本（形如 "2" 或 "1 2"）再回查
+        pg_attribute，避开各版本支持不一致的 int2vector -> 数组转换。
+        表达式分区键（partkey 为 0）拼不出可读的键名，返回 None。
+        """
+        try:
+            cur.execute(
+                "SELECT partstrategy, partkey::pg_catalog.text,"
+                '       "interval"::pg_catalog.text'
+                "  FROM pg_catalog.pg_partition"
+                " WHERE parttype = 'r' AND parentid = %s",
+                (oid,),
+            )
+            row = cur.fetchone()
+        except Exception as exc:
+            _logger.debug("取 GaussDB 分区键失败: %r", exc)
+            return None
+        if not row:
+            return None
+
+        strategy = str(row[0] or "").strip()
+        cols = []
+        for token in str(row[1] or "").split():
+            try:
+                attnum = int(token)
+            except ValueError:
+                continue
+            if attnum <= 0:
+                continue
+            try:
+                cur.execute(
+                    "SELECT attname FROM pg_catalog.pg_attribute"
+                    " WHERE attrelid = %s AND attnum = %s",
+                    (oid, attnum),
+                )
+                found = cur.fetchone()
+            except Exception:
+                found = None
+            if found and found[0]:
+                cols.append(self._ident(found[0]))
+        if not cols:
+            return None
+
+        # GaussDB 的 gsql 是 "Partition By RANGE(biz_date)"（类型和列名之间不留空格），
+        # 这里照抄，别用 psql 的 "RANGE (col)"
+        text = "%s(%s)" % (
+            self._PARTSTRATEGY_LABEL.get(strategy, "RANGE"), ", ".join(cols)
+        )
+        if strategy == "i":
+            step = (self._text_array(row[2]) or [None])[0]
+            if step:
+                text += " INTERVAL (%s)" % self._sql_literal(step)
+        return text
+
+    def _partition_count(self, cur, oid):
+        """分区个数：PG 看 pg_inherits，GaussDB 看 pg_partition。"""
+        try:
+            cur.execute(
+                "SELECT count(*) FROM pg_catalog.pg_inherits WHERE inhparent = %s",
+                (oid,),
+            )
+            row = cur.fetchone()
+            cnt = row[0] if row else 0
+            if cnt:
+                return cnt
+        except Exception as exc:
+            _logger.debug("取分区个数失败: %r", exc)
+        try:
+            cur.execute(
+                "SELECT count(*) FROM pg_catalog.pg_partition"
+                " WHERE parentid = %s AND parttype = 'p'",
+                (oid,),
+            )
+            row = cur.fetchone()
+            return (row[0] if row else 0) or 0
+        except Exception as exc:
+            _logger.debug("取 GaussDB 分区个数失败: %r", exc)
+            return 0
+
+    def _child_partitions(self, cur, oid, nspname):
+        """\\d+ 的子分区清单，返回可直接拼接的每一条文本。
+
+        - PG 10+：pg_inherits，带 "FOR VALUES ..." 边界（和 psql 一致）
+        - 老 PG：没有 relpartbound 列，退化成只打分区名
+        - GaussDB：分区不是独立 relation，走 pg_partition，边界从 boundaries 反推
+        """
+        head = ("SELECT pg_catalog.quote_ident(n.nspname) || '.' ||"
+                "       pg_catalog.quote_ident(c.relname)")
+        tail = ("  FROM pg_catalog.pg_inherits i"
+                "  JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid"
+                "  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+                " WHERE i.inhparent = %s"
+                " ORDER BY c.relname")
+        # 先试带边界的写法，取不到 relpartbound 再退回只列名字
+        for with_bound in (True, False):
+            sql = head + (
+                ", pg_catalog.pg_get_expr(c.relpartbound, c.oid)" if with_bound else ""
+            ) + tail
+            try:
+                cur.execute(sql, (oid,))
+                rows = cur.fetchall()
+            except Exception as exc:
+                _logger.debug("取分区列表失败（with_bound=%s）: %r", with_bound, exc)
+                continue
+            if rows:
+                return [
+                    ("%s %s" % (row[0], (row[1] if len(row) > 1 else None) or "")).strip()
+                    for row in rows
+                ]
+            break
+
+        # GaussDB：分区压根不是独立 relation（不在 pg_class、不在 pg_inherits），
+        # 名字和范围全在 pg_partition 里：parttype='p'，parentid = 分区表的 oid，
+        # partitionno 是范围顺序，boundaries 是上边界（MAXVALUE 那档为 NULL）
+        try:
+            cur.execute(
+                "SELECT relname, partstrategy, boundaries::pg_catalog.text"
+                "  FROM pg_catalog.pg_partition"
+                " WHERE parentid = %s AND parttype = 'p'"
+                " ORDER BY partitionno, relname",
+                (oid,),
+            )
+            rows = cur.fetchall()
+        except Exception as exc:
+            _logger.debug("取 GaussDB 分区列表失败: %r", exc)
+            return []
+        if not rows:
+            return []
+
+        out = []
+        for name, strategy, bounds in rows:
+            full = "%s.%s" % (self._ident(nspname), self._ident(name))
+            values = self._text_array(bounds)
+            if str(strategy or "").strip() in ("r", "i") and values:
+                # 用 GaussDB 自己的写法（和 CREATE TABLE 里的分区子句一致）：
+                #   p202601 VALUES LESS THAN ('2026-02-01')
+                #   p_max   VALUES LESS THAN (MAXVALUE)
+                out.append("%s VALUES LESS THAN (%s)" % (
+                    full, ", ".join(self._bound_literal(v) for v in values)
+                ))
+            else:
+                out.append(full)
+        return out
+
     def _describe_footer(self, cur, oid, nspname, relname, relkind, verbose):
         """拼 psql 那段表格后面的文本：索引/约束/外键/被引用/触发器/规则/视图定义。
 
@@ -868,6 +1208,7 @@ class GSSpecial:
 
         # 分区子表：Partition of / Partition constraint（PG10+；老库查不了整段跳过）
         if relkind not in ("i", "I", "S"):
+            rows = []
             try:
                 rows = run(
                     """SELECT pg_catalog.quote_ident(pn.nspname) || '.' ||
@@ -895,28 +1236,28 @@ class GSSpecial:
                         _logger.debug("取分区约束失败: %r", exc)
             except Exception as exc:
                 _logger.debug("取分区归属失败: %r", exc)
+            # 注：GaussDB 的分区不是独立 relation（不在 pg_class 里），
+            # 压根没有"\\d 分区子表"这种场景，所以这里不做兜底。
 
         # 分区表：Partition key（psql 还会跟一行分区个数，\d+ 时才列出具体分区名）
         if relkind == "p":
+            partkey = None
             try:
                 rows = run("SELECT pg_catalog.pg_get_partkeydef(%s)", (oid,))
                 if rows and rows[0][0]:
-                    out.append("Partition key: %s" % rows[0][0])
+                    partkey = rows[0][0]
             except Exception as exc:
                 _logger.debug("取分区键失败: %r", exc)
-            if not verbose:
-                try:
-                    rows = run(
-                        "SELECT count(*) FROM pg_catalog.pg_inherits WHERE inhparent = %s",
-                        (oid,),
-                    )
-                    cnt = rows[0][0] if rows else 0
-                    if cnt:
-                        out.append(
-                            "Number of partitions: %d (Use \\d+ to list them.)" % cnt
-                        )
-                except Exception as exc:
-                    _logger.debug("取分区个数失败: %r", exc)
+            if not partkey:
+                # GaussDB 没有 pg_get_partkeydef，从 pg_partition 自己拼
+                partkey = self._gaussdb_partkey(cur, oid)
+            if partkey:
+                # 两套话术：psql 是 "Partition key: RANGE (col)"，
+                # GaussDB 的 gsql 是 "Partition By RANGE(col)"
+                if self._gaussdb_partition_capable():
+                    out.append("Partition By %s" % partkey)
+                else:
+                    out.append("Partition key: %s" % partkey)
 
         # 索引
         if relkind not in ("i", "I", "S"):
@@ -953,7 +1294,11 @@ class GSSpecial:
                             elif is_uniq:
                                 line += " UNIQUE CONSTRAINT," if contype == "u" else " UNIQUE,"
                             pos = (indexdef or "").find(" USING ")
-                            line += " " + (indexdef[pos + 7:] if pos >= 0 else (indexdef or ""))
+                            body = indexdef[pos + 7:] if pos >= 0 else (indexdef or "")
+                            # GaussDB 的局部索引会带一长串 LOCAL(PARTITION p1, ...)，
+                            # gsql 自己只打 LOCAL，这里跟着压缩，否则一行长到没法看
+                            body = re.sub(r"LOCAL\(PARTITION[^)]*\)", "LOCAL", body)
+                            line += " " + body
                             if deferrable:
                                 line += " DEFERRABLE"
                             if deferred:
@@ -1068,23 +1413,10 @@ class GSSpecial:
 
         # 分区表下的所有分区（仅 \d+，与 psql 一致）
         if relkind == "p" and verbose:
-            try:
-                rows = run(
-                    """SELECT pg_catalog.quote_ident(n.nspname) || '.' ||
-                              pg_catalog.quote_ident(c.relname)
-                         FROM pg_catalog.pg_inherits i
-                         JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid
-                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                        WHERE i.inhparent = %s
-                        ORDER BY c.relname""",
-                    (oid,),
-                )
-                if rows:
-                    names = [r[0] for r in rows]
-                    pad = " " * len("Partitions: ")
-                    out.append("Partitions: " + (",\n" + pad).join(names))
-            except Exception as exc:
-                _logger.debug("取分区列表失败: %r", exc)
+            parts = self._child_partitions(cur, oid, nspname)
+            if parts:
+                pad = " " * len("Partitions: ")
+                out.append("Partitions: " + (",\n" + pad).join(parts))
 
         # 序列归属：serial / identity 拥有的序列，psql 打 "Owned by: s.t.c"
         if relkind == "S":
@@ -1109,6 +1441,20 @@ class GSSpecial:
                     out.append("Owned by: %s" % rows[0][0])
             except Exception as exc:
                 _logger.debug("取序列归属失败: %r", exc)
+
+        # 分区个数：psql 把它打在最后一行的位置（\d+ 改成列 Partitions，不打这行）
+        if relkind == "p" and not verbose:
+            cnt = self._partition_count(cur, oid)
+            if cnt:
+                if self._gaussdb_partition_capable():
+                    out.append(
+                        "Number of partitions: %d "
+                        "(View pg_partition to check each partition range.)" % cnt
+                    )
+                else:
+                    out.append(
+                        "Number of partitions: %d (Use \\d+ to list them.)" % cnt
+                    )
 
         # \d+ 才打的属主/注释
         if verbose:
@@ -1153,6 +1499,10 @@ class GSSpecial:
             yield (None, None, None,
                    "解析对象名失败：%s" % exc, "", False, True)
             return
+
+        # GaussDB 分区表的 relkind 仍是 'r'，靠 pg_partition 标回 'p'，
+        # 否则 Partition key / Partitions 两段永远不会走到
+        relations = self._mark_partitioned(cur, relations)
 
         if not relations:
             yield (None, None, None,
@@ -1300,8 +1650,168 @@ class GSSpecial:
                    "SELECT 'N/A' AS \"Info\", 'Workload management not available' AS \"Status\"",
                    True, True)
 
+    # ── 性能诊断（pg_catalog 原生视图，不依赖 dbe_perf 权限）──────────
+
+    @staticmethod
+    def _parse_seconds(pattern, default=1, upper=86400):
+        """把 \\slow 的参数解析成秒数；非法值回退默认，避免把入参拼进 SQL。"""
+        if not pattern:
+            return default
+        try:
+            secs = int(str(pattern).strip())
+        except (TypeError, ValueError):
+            return default
+        if secs <= 0:
+            return default
+        return min(secs, upper)
+
+    def _cmd_slow(self, pattern="", **_):
+        """\\slow [秒]：当前执行时间超过阈值的语句（pg_stat_activity）。
+
+        只反映“正在执行”，语句跑完即从视图消失，不是历史慢 SQL。历史慢 SQL
+        要走 dbe_perf.statement_history，需要 sysadmin/monadmin 且只能在
+        postgres 系统库查，普通业务账号查不了，所以这条命令不碰 dbe_perf。
+        """
+        secs = self._parse_seconds(pattern)
+        query = """
+            SELECT
+                pid,
+                usename,
+                datname,
+                application_name,
+                client_addr,
+                state,
+                date_trunc('second', now() - query_start) AS "Duration",
+                substr(query, 1, 120) AS "Query"
+            FROM pg_stat_activity
+            WHERE state = 'active'
+              AND query_start IS NOT NULL
+              AND pid <> pg_backend_pid()
+              AND now() - query_start > interval '{secs} seconds'
+            ORDER BY query_start
+            LIMIT 20
+        """.format(secs=secs)
+        yield (None, None, None, None, query, True, True)
+
+    def _cmd_xact(self, **_):
+        """\\xact：运行超过 1 分钟的事务。
+
+        含长时间 active 的事务和 idle in transaction（持锁不提交，锁表与表
+        膨胀的常见原因）。State Age 是当前状态已持续的时长。
+        """
+        query = """
+            SELECT
+                pid,
+                usename,
+                datname,
+                application_name,
+                state,
+                date_trunc('second', now() - xact_start) AS "Xact Age",
+                date_trunc('second', now() - state_change) AS "State Age",
+                substr(query, 1, 100) AS "Last Query"
+            FROM pg_stat_activity
+            WHERE xact_start IS NOT NULL
+              AND now() - xact_start > interval '1 minute'
+            ORDER BY xact_start
+            LIMIT 20
+        """
+        yield (None, None, None, None, query, True, True)
+
+    def _cmd_lock(self, **_):
+        """\\lock：锁等待及阻塞者。
+
+        GaussDB 没有 pg_blocking_pids()，这里把 pg_locks 自关联求阻塞者：
+        w 是未授予（等待中）的锁，b 是同一锁对象上已授予的锁，w.pid <> b.pid。
+        表名走 pg_class/pg_namespace 拼接，不用 ::regclass（避免 oid 转换差异）。
+        已在内网实测（GaussDB Kernel 507.0.0 / gsrpt001db）验证阻塞关系正确。
+        """
+        query = """
+            SELECT
+                w.pid AS "Blocked PID",
+                wa.usename AS "Blocked User",
+                w.mode AS "Blocked Mode",
+                COALESCE(n.nspname || '.' || c.relname, '-') AS "Relation",
+                b.pid AS "Blocking PID",
+                ba.usename AS "Blocking User",
+                b.mode AS "Blocking Mode",
+                ba.state AS "Blocking State",
+                date_trunc('second', now() - wa.query_start) AS "Wait Time",
+                substr(wa.query, 1, 80) AS "Blocked Query",
+                substr(ba.query, 1, 80) AS "Blocking Query"
+            FROM pg_locks w
+            JOIN pg_locks b
+              ON  w.locktype      IS NOT DISTINCT FROM b.locktype
+              AND w.database      IS NOT DISTINCT FROM b.database
+              AND w.relation      IS NOT DISTINCT FROM b.relation
+              AND w.page          IS NOT DISTINCT FROM b.page
+              AND w.tuple         IS NOT DISTINCT FROM b.tuple
+              AND w.virtualxid    IS NOT DISTINCT FROM b.virtualxid
+              AND w.transactionid IS NOT DISTINCT FROM b.transactionid
+              AND w.classid       IS NOT DISTINCT FROM b.classid
+              AND w.objid         IS NOT DISTINCT FROM b.objid
+              AND w.objsubid      IS NOT DISTINCT FROM b.objsubid
+              AND w.pid <> b.pid
+            LEFT JOIN pg_stat_activity wa ON wa.pid = w.pid
+            LEFT JOIN pg_stat_activity ba ON ba.pid = b.pid
+            LEFT JOIN pg_class     c ON c.oid = w.relation
+            LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE NOT w.granted
+              AND b.granted
+            ORDER BY wa.query_start
+            LIMIT 50
+        """
+        yield (None, None, None, None, query, True, True)
+
+    def _cmd_tablestat(self, **_):
+        """\\tablestat：表扫描统计，按顺序扫描次数排序。
+
+        seq_scan 远大于 idx_scan 且表不小的，是缺索引嫌疑；n_dead_tup 高说明
+        该 vacuum。Live/Dead Rows 是统计估算值（n_live_tup/n_dead_tup），
+        没 analyze 过会是 0，不能当真实行数。
+        """
+        query = """
+            SELECT
+                schemaname AS "Schema",
+                relname AS "Table",
+                seq_scan AS "Seq Scan",
+                idx_scan AS "Idx Scan",
+                n_live_tup AS "Live(est)",
+                n_dead_tup AS "Dead(est)",
+                pg_size_pretty(pg_total_relation_size(relid)) AS "Total Size"
+            FROM pg_stat_user_tables
+            ORDER BY seq_scan DESC
+            LIMIT 20
+        """
+        yield (None, None, None, None, query, True, True)
+
+    def _cmd_idxstat(self, **_):
+        """\\idxstat：从未被扫描过的普通索引（非唯一、非主键、idx_scan = 0）。
+
+        这些索引占空间还拖慢写入，但删之前要确认：分区表的本地索引在
+        pg_stat_user_indexes 里统计可能恒为 0（假阳性），实例刚重启过也不算数。
+        """
+        query = """
+            SELECT
+                s.schemaname AS "Schema",
+                s.relname AS "Table",
+                s.indexrelname AS "Index",
+                s.idx_scan AS "Idx Scan",
+                pg_size_pretty(pg_relation_size(s.indexrelid)) AS "Index Size"
+            FROM pg_stat_user_indexes s
+            JOIN pg_index i ON i.indexrelid = s.indexrelid
+            WHERE NOT i.indisunique
+              AND NOT i.indisprimary
+              AND s.idx_scan = 0
+            ORDER BY pg_relation_size(s.indexrelid) DESC
+            LIMIT 20
+        """
+        yield (None, None, None, None, query, True, True)
+
     def _cmd_distribution(self, pattern="", **_):
-        """Show table distribution info."""
+        """\\dist：显示表的 Schema / 名称 / 类型 / 占用大小。
+
+        集中式部署没有分布/分片信息，这里只给表的基本信息与体积。
+        """
         if not pattern:
             # 这类"提示文本"必须放 status 位（第 4 个），放第 5 个会被当 SQL 发给数据库
             yield (None, None, None,

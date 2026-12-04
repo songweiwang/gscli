@@ -165,6 +165,68 @@ def _as_bool(value, default=False):
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
+# \? 帮助表第三列（Description-CN）的中文释义。
+# 键是注册时的主命令名（不含别名），新增命令时在这里补一行即可。
+_HELP_DESCRIPTION_CN = {
+    # main.py 注册
+    "\\!": "执行本机 shell 命令",
+    "\\?": "显示反斜杠命令帮助",
+    "\\c": "切换到另一个数据库",
+    "\\q": "退出 gscli",
+    "quit": "退出 gscli",
+    "\\#": "刷新自动补全",
+    "\\refresh": "刷新自动补全",
+    "\\i": "执行文件中的命令",
+    "\\o": "把查询结果写入文件",
+    "\\x": "切换展开（竖排）显示",
+    "\\conninfo": "查看当前连接信息",
+    "\\n": "列出、打印或执行命名查询",
+    "\\np": "打印命名查询",
+    "\\ns": "保存命名查询",
+    "\\nd": "删除命名查询",
+    "\\T": "切换结果表格格式",
+    "\\timing": "切换命令计时",
+    "\\pager": "控制查询结果分页",
+    "\\pset": "设置输出选项（格式/空值/展开/分页）",
+    "\\e": "用外部编辑器编辑查询或文件",
+    "\\ef": "用外部编辑器编辑函数定义",
+    "\\ev": "用外部编辑器编辑视图定义",
+    "\\watch": "重复执行查询（默认每 2 秒）",
+    # gsspecial.py 内置
+    "\\l": "列出所有数据库",
+    "\\dt": "列出表",
+    "\\di": "列出索引",
+    "\\dv": "列出视图",
+    "\\ds": "列出序列",
+    "\\df": "列出函数",
+    "\\dn": "列出模式（schema）",
+    "\\du": "列出角色/用户",
+    "\\d": "查看表/视图/索引/序列的定义（列、索引、约束）",
+    "\\dp": "列出表/视图/序列的访问权限",
+    "\\ddp": "列出默认访问权限",
+    "\\dm": "列出物化视图",
+    "\\dT": "列出数据类型",
+    "\\dD": "列出域（domain）",
+    "\\dE": "列出外部表",
+    "\\dF": "列出全文检索配置",
+    "\\do": "列出操作符",
+    "\\db": "列出表空间",
+    "\\dx": "列出已安装的扩展",
+    "\\sf": "显示函数定义",
+    "\\version": "显示 GaussDB 版本信息",
+    "\\compat": "显示数据库兼容模式",
+    "\\nodes": "显示 GaussDB 节点信息",
+    "\\perf": "显示当前数据库的累计性能统计（pg_stat_database）",
+    "\\workload": "显示工作负载组与资源池信息",
+    "\\slow": "显示当前执行超过 N 秒的语句（默认 1 秒）",
+    "\\xact": "显示运行超过 1 分钟的事务",
+    "\\lock": "显示锁等待及阻塞会话",
+    "\\tablestat": "显示表扫描统计（按顺序扫描次数排序）",
+    "\\idxstat": "显示从未被扫描过的普通索引",
+    "\\dist": "显示表的模式、类型和占用大小",
+    "\\encoding": "显示客户端字符编码",
+}
+
 class GsCliQuitError(Exception):
     pass
 
@@ -492,7 +554,8 @@ class GSCli:
 
     def _cmd_watch_help(self, **_):
         yield (None, None, None,
-               "\\watch is only available in interactive mode.")
+               "\\watch 只在交互模式可用：`SQL \\watch [秒]` 重复执行该 SQL，"
+               "或单独 `\\watch [秒]` 重复上一条查询（默认 2 秒，Ctrl-C 退出）。")
 
     def toggle_expanded_display(self, **_):
         """Toggle expanded/vertical output mode."""
@@ -501,7 +564,11 @@ class GSCli:
         yield (None, None, None, f"Expanded display is {state}.")
 
     def show_help(self, **_):
-        """Show all backslash commands with descriptions."""
+        r"""Show all backslash commands with English and Chinese descriptions.
+
+        与 pgcli 一致：按 (rows, headers) 交给通用表格渲染，跟随 `\T` / `\x` 等
+        输出选项，而不是自己拼文本。
+        """
         seen = set()
         unique = []
         for cmd in self.gsspecial.commands.values():
@@ -510,39 +577,40 @@ class GSCli:
             seen.add(id(cmd))
             unique.append(cmd)
         unique.sort(key=lambda c: c.command.replace("\\", "").lower())
-        lines = ["General", "-------"]
-        for cmd in unique:
-            lines.append(f"  {cmd.syntax:<40s} {cmd.description}")
-        lines.append("")
-        yield (None, None, None, "\n".join(lines))
+        headers = ["Command", "Description", "Description-CN"]
+        rows = [
+            [cmd.syntax, cmd.description, _HELP_DESCRIPTION_CN.get(cmd.command, "")]
+            for cmd in unique
+        ]
+        yield (None, rows, headers, "")
 
     # ---- 命名查询（\n 系列） ----
 
-    def _named_query_list(self, verbose=False):
-        """列出全部命名查询；verbose 时带 SQL 定义。"""
+    def _named_query_list(self):
+        """列出全部命名查询：Name / Query 两列。
+
+        与 pgcli 对齐：pgspecial 的 execute_named_query 在无参时固定走
+        ``list_named_queries(True)``，所以 ``\\n`` 和 ``\\n+`` 输出相同、都带 SQL。
+        gscli 旧实现只在 ``\\n+`` 才带 SQL，``\\n`` 只列名字，这里统一。
+        """
         nq = NamedQueries.instance
         names = nq.list()
         if not names:
             yield (None, None, None, NamedQueries.usage)
             return
-        if verbose:
-            width = max(len(n) for n in names)
-            lines = ["%-*s  %s" % (width, n, nq.get(n)) for n in names]
-        else:
-            lines = list(names)
-        yield (None, None, None, "\n".join(lines))
+        yield (None, [[n, nq.get(n)] for n in names], ["Name", "Query"], "")
 
     def named_query(self, pattern="", verbose=False, **_):
-        """\\n：无参列出；带名字执行；\\n+ 列出定义 / 打印定义。"""
+        """\\n：无参列出（带 SQL）；带名字执行，与 pgcli 行为一致。"""
         pattern = (pattern or "").strip()
         if not pattern:
-            yield from self._named_query_list(verbose)
+            yield from self._named_query_list()
             return
 
         params = shlex.split(pattern)
         name = params.pop(0) if params else ""
         if not name:
-            yield from self._named_query_list(verbose)
+            yield from self._named_query_list()
             return
 
         query = NamedQueries.instance.get(name)
@@ -559,12 +627,9 @@ class GSCli:
                 "Too many arguments for '%s': %s" % (name, " ".join(leftovers)),
             )
             return
-        if verbose:
-            # \n+ 名字：只看不跑
-            yield (None, None, None, "> %s" % sql)
-            return
-        # 交给执行器去跑（第 5 项是 SQL，后两项 success/is_special）
-        yield (None, None, None, None, sql, True, True)
+        # 与 pgcli 一致：执行时把 SQL 当标题打出来（"> SELECT ..."），
+        # 不带 verbose 分支——pgcli 的 \n+ 与 \n 等价，都执行。
+        yield ("> %s" % sql, None, None, None, sql, True, True)
 
     def named_query_print(self, pattern="", **_):
         """\\np：按正则打印命名查询。"""
@@ -921,7 +986,8 @@ class GSCli:
                 seconds = int(timing_part)
             except ValueError:
                 pass
-        return command if command else None, seconds
+        # 空串表示 \watch 前面没写 SQL，由调用方补上一条查询；None 表示压根不是 \watch
+        return command, seconds
 
     def initialize_logging(self):
 
@@ -1258,6 +1324,9 @@ class GSCli:
                     click.secho("Your call!")
             output, query = self._evaluate_command(text)
         except KeyboardInterrupt:
+            # \watch 循环里按 Ctrl-C 要退出整个循环，不能被这里吃掉
+            if self.watch_command:
+                raise
             # Restart connection to the database
             self.gsexecute.connect()
             logger.debug("cancelled query, sql: %r", text)
@@ -1267,7 +1336,7 @@ class GSCli:
         except OperationalError as e:
             logger.error("sql: %r, error: %r", text, e)
             logger.error("traceback: %r", traceback.format_exc())
-            self._handle_server_closed_connection(text)
+            self._handle_server_closed_connection(text, e)
         except (GsCliQuitError, EOFError) as e:
             raise
         except Exception as e:
@@ -1276,7 +1345,7 @@ class GSCli:
             click.secho(str(e), err=True, fg="red")
         else:
             try:
-                if self.output_file and not text.startswith(("\\o ", "\\? ")):
+                if self.output_file and not text.startswith(("\\o ", "\\?")):
                     try:
                         with open(self.output_file, "a", encoding="utf-8") as f:
                             click.echo(text, file=f)
@@ -1334,7 +1403,6 @@ class GSCli:
         if not self.less_chatty:
             print("Server: GaussDB", self.gsexecute.server_version)
             print("Version:", __version__)
-            print("Home: https://github.com/songweiwang/gscli")
 
         try:
             while True:
@@ -1365,6 +1433,7 @@ class GSCli:
 
     def handle_watch_command(self, text):
         # Initialize default metaquery in case execution fails
+        query = None
         self.watch_command, timing = self._get_watch_command(text)
 
         # If we run \watch without a command, apply it to the last query run.
@@ -1391,7 +1460,8 @@ class GSCli:
         else:
             query = self.execute_command(text)
 
-        self.query_history.append(query)
+        if query is not None:
+            self.query_history.append(query)
 
     def _build_cli(self, history):
         key_bindings = gscli_bindings(self)
@@ -1574,13 +1644,26 @@ class GSCli:
 
         return output, meta_query
 
-    def _handle_server_closed_connection(self, text):
-        """Used during CLI execution."""
+    def _handle_server_closed_connection(self, text, error=None):
+        """连接被服务端关闭时的收尾（含 DBA kill 掉长查询）。
+
+        注意：这里**绝不重跑原语句**。旧实现重连后会把 text 再 execute 一遍，
+        于是被 `pg_terminate_backend` / `kill` 掉的慢查询又原样跑一次——
+        既是对方明确要停的那条，也要让用户再白等几十秒。现在只恢复连接，
+        让后续查询继续可用，本次语句直接判定为取消。
+        """
+        reason = ""
+        if error is not None:
+            lines = [x.strip() for x in str(error).splitlines() if x.strip()]
+            if lines:
+                reason = lines[0][:160]
+        msg = "Query cancelled: connection closed by server (not retried)"
+        if reason:
+            msg += " — " + reason
+        click.secho(msg, err=True, fg="red")
         try:
-            click.secho("Reconnecting...", fg="green")
             self.gsexecute.connect()
-            click.secho("Reconnected!", fg="green")
-            self.execute_command(text)
+            click.secho("Reconnected, session ready.", fg="yellow")
         except OperationalError as e:
             click.secho("Reconnect Failed", fg="red")
             click.secho(str(e), err=True, fg="red")
