@@ -219,11 +219,11 @@ _HELP_DESCRIPTION_CN = {
     "\\perf": "显示当前数据库的累计性能统计（pg_stat_database）",
     "\\workload": "显示工作负载组与资源池信息",
     "\\slow": "显示当前执行超过 N 秒的语句（默认 1 秒）",
-    "\\xact": "显示运行超过 1 分钟的事务",
+    "\\xact": "显示运行超过 N 秒的事务（默认 60 秒）",
     "\\lock": "显示锁等待及阻塞会话",
-    "\\tablestat": "显示表扫描统计（按顺序扫描次数排序）",
+    "\\tablestat": "显示表扫描统计，可指定 [schema.]表名",
     "\\idxstat": "显示从未被扫描过的普通索引",
-    "\\dist": "显示表的模式、类型和占用大小",
+    "\\dist": "显示表的模式、类型和占用大小，可带 schema 前缀",
     "\\encoding": "显示客户端字符编码",
 }
 
@@ -296,6 +296,9 @@ class GSCli:
         self.set_default_pager(c)
         self.output_file = None
         self.gsspecial = GSSpecial()
+        # 嵌入式调用（直接传入 executor）不会走下面的 connect()，这里补一次
+        if self.gsexecute is not None:
+            self.gsspecial.attach_executor(self.gsexecute)
 
         self.multi_line = c["main"].as_bool("multi_line")
         self.multiline_mode = c["main"].get("multi_line_mode", "psql")
@@ -1269,6 +1272,11 @@ class GSCli:
             sys.exit(1)
 
         self.gsexecute = gsexecute
+
+        # 诊断旁路连接复用主连接的参数与节点身份。GSSpecial 早于 executor
+        # 创建，这里补一次注入；重连也走这里，注入幂等（只换引用）。
+        if getattr(self, "gsspecial", None) is not None:
+            self.gsspecial.attach_executor(gsexecute)
 
     def handle_editor_command(self, text):
         r"""

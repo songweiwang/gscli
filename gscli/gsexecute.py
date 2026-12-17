@@ -245,6 +245,11 @@ class GSExecute:
         self.compat_mode = None  # 'A' (Oracle), 'B'/'M' (MySQL), 'C' (PostgreSQL)
         self.is_distributed = False
         self.is_virtual_database = lambda: False
+        # 当前连接的节点身份（地址/端口/是否备库）；\\slow 据此决定要不要再查主库
+        self.node_info = {}
+        # 每成功建一次连接就 +1；诊断旁路连接据此判断主备切换后要不要重建，
+        # 否则主连接已经重连到新节点，旁路连接还挂在旧节点上，查出来的数据是错的
+        self.conn_generation = 0
         self.connect(
             database, user, password, host, port, dsn,
             sslmode=sslmode, sslcert=sslcert, sslkey=sslkey,
@@ -353,6 +358,74 @@ class GSExecute:
         # Detect GaussDB-specific features
         self._detect_gaussdb_features()
 
+        # 节点身份 + 代次（见 __init__ 里的说明）
+        self.node_info = self._probe_node(conn)
+        self.conn_generation += 1
+
+    def _probe_node(self, conn):
+        """探测当前连接的节点身份：地址、端口、是否处于备库。
+
+        拆成两次查询：inet_server_addr/port 一定存在；pg_is_in_recovery()
+        在个别版本上可能没有，失败时只把 in_recovery 置 None，不影响连接可用。
+        角色未知时上层按“备库”处理——宁可多查一次主库，也不要漏掉主库的数据。
+        """
+        info = {"host": None, "port": None, "in_recovery": None}
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT inet_server_addr()::text, inet_server_port()")
+                row = cur.fetchone()
+                if row:
+                    info["host"] = row[0] or "unix"
+                    info["port"] = row[1]
+        except Exception as e:
+            _logger.debug("node address probe failed: %r", e)
+
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_is_in_recovery()")
+                row = cur.fetchone()
+                if row:
+                    info["in_recovery"] = bool(row[0])
+        except Exception as e:
+            _logger.debug("pg_is_in_recovery probe failed: %r", e)
+
+        _logger.info("node identity: %s", info)
+        return info
+
+    def new_diag_connection(self, target_session_attrs="read-write",
+                            connect_timeout=5):
+        """建一条仅供诊断使用的旁路连接，落到主连接缺的那一侧。
+
+        target_session_attrs：'read-write' → 主库；'read-only' → 备库。
+
+        与主连接彻底隔离：参数取 _conn_params 的**副本**，只改
+        target_session_attrs / connect_timeout，绝不回写 self._conn_params——
+        一旦回写，主连接下次重连就会被带成 read-write，备库那层物理只读
+        保护当场失效。
+
+        连上立刻 SET default_transaction_read_only=on：就算上层路由错了，
+        这条通道也写不进去。设置失败直接抛异常，由上层按“旁路通道不可用”
+        降级提示，不静默放行。
+
+        :return: (conn, node_info)
+        """
+        params = dict(self._conn_params)
+        params["target_session_attrs"] = target_session_attrs
+        params["connect_timeout"] = connect_timeout
+
+        conn = psycopg2.connect(**params)
+        conn.set_client_encoding("utf8")
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SET default_transaction_read_only = on")
+        except Exception:
+            try:
+                conn.close()
+            finally:
+                raise
+        return conn, self._probe_node(conn)
+
     def _detect_gaussdb_features(self):
         """Detect GaussDB version, compatibility mode, and distribution."""
         try:
@@ -391,6 +464,19 @@ class GSExecute:
         except Exception:
             _logger.debug("Not a distributed GaussDB instance")
             self.is_distributed = False
+
+    @property
+    def is_multi_host(self):
+        """host 是否多节点地址（决定有没有“另一侧”可旁路）。
+
+        nsr 只在 host 是多 IP 时附加 target_session_attrs；直接跑 gscli
+        `-h a,b,c` 时 _conn_params["host"] 里带逗号。两个信号任一成立即可。
+        dsn 形式（-d "host=..."）取不到 host 列表，按单节点处理。
+        """
+        if (self.extra_args or {}).get("target_session_attrs"):
+            return True
+        host = (self._conn_params or {}).get("host") or ""
+        return "," in host
 
     @property
     def short_host(self):

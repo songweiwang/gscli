@@ -5,25 +5,14 @@ GaussDB uses pg_catalog system tables (maintained for PG-compatible access),
 plus GaussDB-specific schemas (dbe_perf, sys, etc.).
 """
 
+import atexit
+import contextlib
 import logging
 import re
 import subprocess
+import threading
+import time
 from collections import OrderedDict
-
-
-def _sanitize_pattern(pattern):
-    """Sanitize user input for SQL LIKE patterns.
-
-    Escapes SQL wildcards and special characters to prevent injection.
-    Only allows alphanumeric, underscore, dot, and wildcard (% and _).
-    """
-    if not pattern:
-        return pattern
-    # Remove any characters that aren't alphanumeric, underscore, dot, space, or wildcards
-    sanitized = re.sub(r"[^a-zA-Z0-9_.% *?]", "", pattern)
-    # Convert shell-style wildcards to SQL LIKE
-    sanitized = sanitized.replace("*", "%").replace("?", "_")
-    return sanitized
 
 
 def _sql_name_pattern(pattern):
@@ -84,7 +73,182 @@ def _sanitize_identifier(name):
         return None  # Invalid identifier
     return name
 
+
 _logger = logging.getLogger(__name__)
+
+# 不带 schema 前缀时排除系统 schema 的条件（和 psql 一致）。
+# 一旦用户写了 schema.（如 \di pg_catalog.*），这些排除要全部让位，
+# 否则 psql 里能看的系统对象在 gscli 里永远看不到。
+_SYSTEM_SCHEMA_EXCLUSIONS = (
+    "n.nspname <> 'pg_catalog'",
+    "n.nspname <> 'information_schema'",
+    "n.nspname !~ '^pg_toast'",
+)
+
+class _DiagChannel:
+    """诊断用的旁路连接：补主连接缺的那一侧（本地主 → 连备库，本地备 → 连主库）。
+
+    懒建：第一次执行诊断命令时才连，连不上不影响主连接。
+    回收：空闲 IDLE_TIMEOUT 秒关闭（滑动计时），或者建立后超过
+    MAX_LIFETIME 秒强制重建（绝对上限），防止被低频使用刷成事实上的常驻连接。
+
+    一次性：通道只服务一个目标角色。调用方请求的 target_session_attrs 与
+    当前连接不一致时就丢弃重建（例如 -a 会话先查备库、之后某处要查主库）。
+
+    并发：查询期间持 _lock，Timer 到点抢不到锁就置 _pending_close，本次
+    查询照常返回、返回后再关。psycopg2 的连接不是线程安全的，后台线程直接
+    close 一条正在用的连接会炸。
+
+    失效：executor 每次重连都会推进 conn_generation，代次不一致说明发生过
+    主备切换，旧连接可能还挂在已经降级的节点上，必须丢弃重建。
+    """
+
+    IDLE_TIMEOUT = 300      # 空闲 5 分钟就关
+    MAX_LIFETIME = 600      # 建立后最长 10 分钟，强制重建
+    CONNECT_TIMEOUT = 5     # 旁路节点不通时快速失败，别把终端卡死
+
+    def __init__(self, executor_provider):
+        self._executor = executor_provider
+        self._lock = threading.RLock()
+        self._conn = None
+        self._info = {}
+        self._target = None
+        self._generation = -1
+        self._created_at = 0.0
+        self._last_used = 0.0
+        self._timer = None
+        self._pending_close = False
+        self._last_error = None
+        self.created_count = 0
+        self.closed_count = 0
+
+    # ── 对外接口 ──────────────────────────────────────────────────
+
+    @contextlib.contextmanager
+    def session(self, target_session_attrs="read-write"):
+        """借一条旁路连接；退出时刷新空闲计时。建不出来会抛异常。
+
+        target_session_attrs: 'read-write'（连主库）或 'read-only'（连备库）。
+        与已建连接的 target 不一致就丢弃重建。
+
+        进入时先停掉空闲计时器：正在查询不算空闲，免得查到一半被 Timer
+        判成超时。退出时重新计 5 分钟（滑动），所以连续诊断永远复用同一条。
+        """
+        with self._lock:
+            conn = self._ensure_locked(target_session_attrs)
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            try:
+                yield conn
+            finally:
+                self._pending_close = False
+                self._touch_locked()
+
+    def info(self):
+        with self._lock:
+            return dict(self._info)
+
+    def status(self):
+        with self._lock:
+            now = time.time()
+            opened = self._conn is not None
+            st = {
+                "open": opened,
+                "host": self._info.get("host"),
+                "port": self._info.get("port"),
+                "in_recovery": self._info.get("in_recovery"),
+                "target": self._target,
+                "created": self.created_count,
+                "closed": self.closed_count,
+                "last_error": self._last_error,
+            }
+            if opened:
+                st["idle_left"] = max(0.0, self.IDLE_TIMEOUT - (now - self._last_used))
+                st["life_left"] = max(0.0, self.MAX_LIFETIME - (now - self._created_at))
+            return st
+
+    def close(self, reason="manual"):
+        with self._lock:
+            self._close_locked(reason)
+
+    # ── 内部实现 ──────────────────────────────────────────────────
+
+    def _ensure_locked(self, target="read-write"):
+        now = time.time()
+        if self._conn is not None and self._target != target:
+            # 请求的目标角色变了（-a 会话里查备库 / 查主库），旧连接不能复用
+            self._close_locked("target changed")
+        if self._conn is not None:
+            ex = self._executor()
+            stale = (
+                getattr(self._conn, "closed", 0)
+                or self._pending_close
+                or (now - self._created_at) > self.MAX_LIFETIME
+                or (ex is not None and ex.conn_generation != self._generation)
+            )
+            if stale:
+                self._close_locked("stale")
+
+        if self._conn is None:
+            ex = self._executor()
+            if ex is None:
+                raise RuntimeError("诊断通道未就绪（executor 未注入）")
+            try:
+                conn, info = ex.new_diag_connection(
+                    target_session_attrs=target,
+                    connect_timeout=self.CONNECT_TIMEOUT,
+                )
+            except Exception as e:
+                self._last_error = "%s: %s" % (e.__class__.__name__, str(e).strip())
+                raise
+            self._conn = conn
+            self._info = info or {}
+            self._target = target
+            self._generation = ex.conn_generation
+            self._created_at = now
+            self._last_used = now
+            self._last_error = None
+            self.created_count += 1
+        return self._conn
+
+    def _touch_locked(self):
+        self._last_used = time.time()
+        if self._timer is not None:
+            self._timer.cancel()
+        timer = threading.Timer(self.IDLE_TIMEOUT, self._on_idle)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def _on_idle(self):
+        # 主线程可能正在这条连接上跑查询，抢不到锁就打标记，等这次用完再关
+        if not self._lock.acquire(blocking=False):
+            self._pending_close = True
+            return
+        try:
+            self._close_locked("idle timeout")
+        finally:
+            self._lock.release()
+
+    def _close_locked(self, reason=""):
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        conn, self._conn = self._conn, None
+        self._info = {}
+        self._target = None
+        self._generation = -1
+        self._created_at = 0.0
+        self._pending_close = False
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception as e:
+                _logger.debug("关闭诊断连接失败: %r", e)
+            self.closed_count += 1
+            _logger.debug("诊断连接已关闭（%s）", reason)
+
 
 # Command argument types
 NO_QUERY = 0
@@ -122,6 +286,9 @@ class GSSpecial:
         self.current_cursor = None
         # pg_partition 是不是 GaussDB 那套（有 parentid），首次 \d/\dt 时探测后缓存
         self._part_capable = None
+        # 诊断旁路连接：复用主连接的参数与节点身份，由 main 建好 executor 后注入
+        self._executor = None
+        self._diag = None
         self._register_builtin_commands()
 
     def register(self, handler, command, syntax, description,
@@ -301,8 +468,8 @@ class GSSpecial:
             arg_type=NO_QUERY,
         )
         self.register(
-            self._cmd_xact, '\\xact', '\\xact',
-            'Show transactions running longer than 1 minute.',
+            self._cmd_xact, '\\xact', '\\xact [seconds]',
+            'Show transactions running longer than N seconds (default 60).',
             arg_type=NO_QUERY,
         )
         self.register(
@@ -311,8 +478,13 @@ class GSSpecial:
             arg_type=NO_QUERY,
         )
         self.register(
-            self._cmd_tablestat, '\\tablestat', '\\tablestat',
-            'Show table scan statistics, top 20 by sequential scans.',
+            self._cmd_diag, '\\diag', '\\diag',
+            'Show diagnostic channel status (primary link, TTL, session visibility).',
+            arg_type=NO_QUERY,
+        )
+        self.register(
+            self._cmd_tablestat, '\\tablestat', '\\tablestat [pattern]',
+            'Show table scan statistics; optional [schema.]table pattern.',
             arg_type=NO_QUERY,
         )
         self.register(
@@ -322,8 +494,8 @@ class GSSpecial:
         )
         # 表信息与占用大小（集中式部署没有分布/分片概念，只给元信息与体积）
         self.register(
-            self._cmd_distribution, '\\dist', '\\dist [table]',
-            'Show table schema, type and size.',
+            self._cmd_distribution, '\\dist', '\\dist [pattern]',
+            'Show schema, type and size of tables matching pattern.',
             arg_type=QUERY,
         )
         # Encoding
@@ -447,6 +619,47 @@ class GSSpecial:
         self._part_capable = ok
         return ok
 
+    def _name_conditions(self, pattern, schema_col, name_col,
+                         visible_sql=None, system_exclusions=()):
+        r"""把 psql 风格的 ``[schema.]name`` 转成一组 ``AND`` 条件。
+
+        规则与 ``\dt`` / psql 完全一致：
+
+        - 带 schema 前缀（``sch.*``、``pg_catalog.*``）→ 只按 schema 正则过滤，
+          **不加** visible 可见性条件、**不加**系统 schema 排除，这样
+          ``\di sch.*`` 能列到 search_path 之外的对象
+        - 不带前缀 → 先用 ``system_exclusions`` 排掉系统 schema，再按
+          ``visible_sql`` 做 search_path 可见性过滤
+        - ``schema_col`` 为 None 表示该命令没有 schema 维度（``\dn`` / ``\db`` /
+          ``\dx``），只按 name 正则过滤
+
+        正则统一走 ``pg_catalog.~`` + ``_sql_literal`` 转义（这些 handler 只能
+        yield 一段 SQL 文本，executor 那边是 ``cur.execute(sql)`` 不带参数，
+        所以不能像 ``_resolve_relations`` 那样用 %s 占位符）。
+        """
+        schema_re, name_re = _sql_name_pattern(pattern)
+        conds = []
+        if schema_col is not None:
+            if schema_re:
+                conds.append("%s OPERATOR(pg_catalog.~) %s"
+                             % (schema_col, self._sql_literal(schema_re)))
+            else:
+                conds.extend(system_exclusions)
+                if visible_sql:
+                    conds.append(visible_sql)
+        if name_re:
+            conds.append("%s OPERATOR(pg_catalog.~) %s"
+                         % (name_col, self._sql_literal(name_re)))
+        return conds
+
+    def _add_name_filter(self, query, pattern, schema_col, name_col,
+                         visible_sql=None, system_exclusions=()):
+        """把 ``_name_conditions`` 的条件追加到已有 WHERE 的 query 后面。"""
+        for cond in self._name_conditions(
+                pattern, schema_col, name_col, visible_sql, system_exclusions):
+            query += "\n              AND " + cond
+        return query
+
     def _list_objects(self, kinds, pattern="", verbose=False):
         """\\dt / \\dv / \\dm / \\ds / \\d 共用的列表查询（对齐 pgspecial.list_objects）。
 
@@ -454,8 +667,6 @@ class GSSpecial:
         - pattern 走 psql 规则（schema.表、`*` `?` 通配、双引号保留大小写），
           不再用 ILIKE，和 \\d 的解析保持一致
         """
-        schema_re, name_re = _sql_name_pattern(pattern)
-
         verbose_cols = ""
         if verbose:
             verbose_cols = (""",
@@ -492,16 +703,13 @@ class GSSpecial:
             ", ".join("'%s'" % k for k in kinds),
         )
 
-        if schema_re:
-            sql += " AND n.nspname OPERATOR(pg_catalog.~) %s" % self._sql_literal(schema_re)
-        else:
-            # 和 pgspecial 一致：不带 schema 时只看 search_path 可见的，排除系统 schema
-            sql += ("\n              AND n.nspname <> 'pg_catalog'"
-                    "\n              AND n.nspname <> 'information_schema'"
-                    "\n              AND n.nspname !~ '^pg_toast'"
-                    "\n              AND pg_catalog.pg_table_is_visible(c.oid)")
-        if name_re:
-            sql += " AND c.relname OPERATOR(pg_catalog.~) %s" % self._sql_literal(name_re)
+        # 和 pgspecial 一致：不带 schema 时只看 search_path 可见的，排除系统 schema；
+        # 带 schema 前缀（\dt sch.*）时不加 visible、也不排除系统 schema
+        sql = self._add_name_filter(
+            sql, pattern, "n.nspname", "c.relname",
+            "pg_catalog.pg_table_is_visible(c.oid)",
+            _SYSTEM_SCHEMA_EXCLUSIONS,
+        )
         sql += "\n            ORDER BY 1, 2"
         yield (None, None, None, None, sql, True, True)
 
@@ -534,13 +742,13 @@ class GSSpecial:
             JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             JOIN pg_catalog.pg_am am ON am.oid = c.relam
-            WHERE n.nspname <> 'pg_catalog'
-              AND pg_catalog.pg_table_is_visible(c.oid)
-        """
-        safe_pattern = _sanitize_pattern(pattern) if pattern else None
-        # Note: pattern will be applied by the executor using mogrify
-        if safe_pattern:
-            query += f" AND c.relname ILIKE '{safe_pattern}'"
+            WHERE true"""
+        # \di sch.* 要能列 search_path 之外的索引：带 schema 前缀时不加 visible 条件
+        query = self._add_name_filter(
+            query, pattern, "n.nspname", "c.relname",
+            "pg_catalog.pg_table_is_visible(c.oid)",
+            _SYSTEM_SCHEMA_EXCLUSIONS,
+        )
         query += " ORDER BY 1, 2"
         yield (None, None, None, None, query, True, True)
 
@@ -578,25 +786,28 @@ class GSSpecial:
             SELECT {cols}
             FROM pg_catalog.pg_proc p
             LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname <> 'pg_catalog'
-              AND n.nspname <> 'information_schema'
-              AND pg_catalog.pg_function_is_visible(p.oid)
-        """
-        safe_pattern = _sanitize_pattern(pattern) if pattern else None
-        if safe_pattern:
-            query += f" AND p.proname ILIKE '{safe_pattern}'"
+            WHERE true"""
+        # \df sch.* 同理：带 schema 前缀时不加 pg_function_is_visible
+        query = self._add_name_filter(
+            query, pattern, "n.nspname", "p.proname",
+            "pg_catalog.pg_function_is_visible(p.oid)",
+            _SYSTEM_SCHEMA_EXCLUSIONS,
+        )
         query += " ORDER BY 1, 2"
         yield (None, None, None, None, query, True, True)
 
     def _cmd_list_schemas(self, pattern="", **_):
-        """List schemas."""
+        r"""\dn[+] [pattern]：schema。psql 的排除规则照旧，pattern 按名匹配。"""
         query = """
             SELECT n.nspname AS "Name",
                    pg_catalog.pg_get_userbyid(n.nspowner) AS "Owner"
             FROM pg_catalog.pg_namespace n
             WHERE n.nspname !~ '^pg_'
-              AND n.nspname <> 'information_schema'
-            ORDER BY 1"""
+              AND n.nspname <> 'information_schema'"""
+        # schema 本身就是"名字"，没有 schema 维度，所以 schema_col 传 None
+        for cond in self._name_conditions(pattern, None, "n.nspname"):
+            query += "\n              AND " + cond
+        query += "\n            ORDER BY 1"""
         yield (None, None, None, None, query, True, True)
 
     def _cmd_list_users(self, pattern="", **_):
@@ -613,8 +824,10 @@ class GSSpecial:
                    r.rolcreatedb AS "Create DB?",
                    r.rolcanlogin AS "Can login?"
             FROM pg_catalog.pg_roles r
-            WHERE r.rolname !~ '^pg_'
-            ORDER BY 1"""
+            WHERE r.rolname !~ '^pg_'"""
+        for cond in self._name_conditions(pattern, None, "r.rolname"):
+            query += "\n              AND " + cond
+        query += "\n            ORDER BY 1"""
         yield (None, None, None, None, query, True, True)
 
     # ---- 权限 ----
@@ -641,18 +854,21 @@ class GSSpecial:
             SELECT %s
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
-              AND n.nspname <> 'pg_catalog'
-              AND n.nspname <> 'information_schema'
-              AND pg_catalog.pg_table_is_visible(c.oid)""" % cols
-        safe = _sanitize_pattern(pattern) if pattern else None
-        if safe:
-            query += " AND c.relname ILIKE '%s'" % safe
+            WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')""" % cols
+        query = self._add_name_filter(
+            query, pattern, "n.nspname", "c.relname",
+            "pg_catalog.pg_table_is_visible(c.oid)",
+            _SYSTEM_SCHEMA_EXCLUSIONS,
+        )
         query += " ORDER BY 1, 2"
         yield (None, None, None, None, query, True, True)
 
     def _cmd_default_privileges(self, pattern="", verbose=False, **_):
-        r"""\ddp：默认权限（ALTER DEFAULT PRIVILEGES）。"""
+        r"""\ddp [pattern]：默认权限（ALTER DEFAULT PRIVILEGES）。
+
+        和 psql 一致：pattern 同时匹配 schema 名和属主名（OR），任一侧命中就列；
+        schema 为空的记录是全局默认权限（没有 IN SCHEMA），只能靠属主名命中。
+        """
         query = """
             SELECT pg_catalog.pg_get_userbyid(d.defaclrole) AS "Owner",
                    COALESCE(n.nspname, '') AS "Schema",
@@ -666,8 +882,15 @@ class GSSpecial:
                    COALESCE(pg_catalog.array_to_string(d.defaclacl, chr(10)), '')
                        AS "Access privileges"
             FROM pg_catalog.pg_default_acl d
-            LEFT JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace
-            ORDER BY 1, 2, 3"""
+            LEFT JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace"""
+        _, name_re = _sql_name_pattern(pattern)
+        if name_re:
+            rex = self._sql_literal(name_re)
+            query += ("""
+            WHERE n.nspname OPERATOR(pg_catalog.~) %s
+               OR pg_catalog.pg_get_userbyid(d.defaclrole)
+                  OPERATOR(pg_catalog.~) %s""" % (rex, rex))
+        query += "\n            ORDER BY 1, 2, 3"
         yield (None, None, None, None, query, True, True)
 
     # ---- 其他对象清单 ----
@@ -688,12 +911,12 @@ class GSSpecial:
                    OR (SELECT c.relkind = 'c'
                          FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))
               AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type el
-                               WHERE el.oid = t.typelem AND el.typarray = t.oid)
-              AND n.nspname <> 'pg_catalog'
-              AND n.nspname <> 'information_schema'"""
-        safe = _sanitize_pattern(pattern) if pattern else None
-        if safe:
-            query += " AND t.typname ILIKE '%s'" % safe
+                               WHERE el.oid = t.typelem AND el.typarray = t.oid)"""
+        query = self._add_name_filter(
+            query, pattern, "n.nspname", "t.typname", None,
+            ("n.nspname <> 'pg_catalog'",
+             "n.nspname <> 'information_schema'"),
+        )
         query += " ORDER BY 1, 2"
         yield (None, None, None, None, query, True, True)
 
@@ -708,9 +931,8 @@ class GSSpecial:
             FROM pg_catalog.pg_type t
             JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
             WHERE t.typtype = 'd'"""
-        safe = _sanitize_pattern(pattern) if pattern else None
-        if safe:
-            query += " AND t.typname ILIKE '%s'" % safe
+        # domain 本来就不限 schema，这里只补 schema. / 名字两段过滤
+        query = self._add_name_filter(query, pattern, "n.nspname", "t.typname")
         query += " ORDER BY 1, 2"
         yield (None, None, None, None, query, True, True)
 
@@ -725,12 +947,12 @@ class GSSpecial:
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             LEFT JOIN pg_catalog.pg_foreign_table ft ON ft.ftrelid = c.oid
             LEFT JOIN pg_catalog.pg_foreign_server s ON s.oid = ft.ftserver
-            WHERE c.relkind = 'f'
-              AND n.nspname <> 'pg_catalog'
-              AND n.nspname <> 'information_schema'"""
-        safe = _sanitize_pattern(pattern) if pattern else None
-        if safe:
-            query += " AND c.relname ILIKE '%s'" % safe
+            WHERE c.relkind = 'f'"""
+        query = self._add_name_filter(
+            query, pattern, "n.nspname", "c.relname", None,
+            ("n.nspname <> 'pg_catalog'",
+             "n.nspname <> 'information_schema'"),
+        )
         query += " ORDER BY 1, 2"
         yield (None, None, None, None, query, True, True)
 
@@ -744,11 +966,12 @@ class GSSpecial:
             FROM pg_catalog.pg_ts_config c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.cfgnamespace
             JOIN pg_catalog.pg_ts_parser p ON p.oid = c.cfgparser
-            WHERE n.nspname <> 'pg_catalog'
-              AND n.nspname <> 'information_schema'"""
-        safe = _sanitize_pattern(pattern) if pattern else None
-        if safe:
-            query += " AND c.cfgname ILIKE '%s'" % safe
+            WHERE true"""
+        query = self._add_name_filter(
+            query, pattern, "n.nspname", "c.cfgname", None,
+            ("n.nspname <> 'pg_catalog'",
+             "n.nspname <> 'information_schema'"),
+        )
         query += " ORDER BY 1, 2"
         yield (None, None, None, None, query, True, True)
 
@@ -765,11 +988,12 @@ class GSSpecial:
                    pg_catalog.obj_description(o.oid, 'pg_operator') AS "Description"
             FROM pg_catalog.pg_operator o
             JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace
-            WHERE n.nspname <> 'pg_catalog'
-              AND n.nspname <> 'information_schema'"""
-        safe = _sanitize_pattern(pattern) if pattern else None
-        if safe:
-            query += " AND o.oprname ILIKE '%s'" % safe
+            WHERE true"""
+        query = self._add_name_filter(
+            query, pattern, "n.nspname", "o.oprname", None,
+            ("n.nspname <> 'pg_catalog'",
+             "n.nspname <> 'information_schema'"),
+        )
         query += " ORDER BY 1, 2, 3, 4"
         yield (None, None, None, None, query, True, True)
 
@@ -780,9 +1004,10 @@ class GSSpecial:
                    pg_catalog.pg_get_userbyid(s.spcowner) AS "Owner",
                    pg_catalog.pg_tablespace_location(s.oid) AS "Location"
             FROM pg_catalog.pg_tablespace s"""
-        safe = _sanitize_pattern(pattern) if pattern else None
-        if safe:
-            query += " WHERE s.spcname ILIKE '%s'" % safe
+        # 表空间没有 schema 维度，只按名字匹配
+        conds = self._name_conditions(pattern, None, "s.spcname")
+        if conds:
+            query += " WHERE " + " AND ".join(conds)
         query += " ORDER BY 1"
         yield (None, None, None, None, query, True, True)
 
@@ -795,9 +1020,9 @@ class GSSpecial:
                    pg_catalog.obj_description(e.oid, 'pg_extension') AS "Description"
             FROM pg_catalog.pg_extension e
             LEFT JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace"""
-        safe = _sanitize_pattern(pattern) if pattern else None
-        if safe:
-            query += " WHERE e.extname ILIKE '%s'" % safe
+        conds = self._name_conditions(pattern, None, "e.extname")
+        if conds:
+            query += " WHERE " + " AND ".join(conds)
         query += " ORDER BY 1"
         yield (None, None, None, None, query, True, True)
 
@@ -1650,6 +1875,194 @@ class GSSpecial:
                    "SELECT 'N/A' AS \"Info\", 'Workload management not available' AS \"Status\"",
                    True, True)
 
+    # ── 主备双路诊断 ────────────────────────────────────────────────
+    # 集中式一主两备：pg_stat_activity / pg_locks / pg_stat_* 都是**节点本地**
+    # 视图，备库上只能看到备库自己的会话。要看全集群只能主备各查一次：
+    # 备库侧走主连接（用户当前所在的只读连接），主库侧走 _DiagChannel 的
+    # 旁路连接（懒建、只读、TTL 回收）。
+
+    DIAG_LIMIT = 20
+
+    def attach_executor(self, executor):
+        """注入 executor —— 旁路连接要用它的连接参数和节点身份。
+
+        GSCli 里 GSSpecial 先于 executor 创建，且每次重连都会重新赋值
+        self.gsexecute，所以这里必须幂等：只换引用，不重建通道。已经在用
+        的通道靠 conn_generation 换代识别主备切换。
+        """
+        self._executor = executor
+        if self._diag is None:
+            self._diag = _DiagChannel(lambda: self._executor)
+            atexit.register(self._diag.close)
+
+    def close(self):
+        """退出时关掉旁路连接（atexit 里也会调一次）。"""
+        if self._diag is not None:
+            self._diag.close("shutdown")
+
+    def _local_is_primary(self):
+        """主连接是否就在主库。
+
+        用运行时的 pg_is_in_recovery() 判断，不看 -a 参数：参数只代表
+        target_session_attrs，实际落点可能因单节点部署、主备切换而变化。
+        探测失败（None）按“备库”处理——宁可多查一次主库，也不漏数据。
+        """
+        info = getattr(self._executor, "node_info", None) or {}
+        return info.get("in_recovery") is False
+
+    def _multi_node(self):
+        """是否多节点集群（有可旁路的“另一侧”）。
+
+        nsr 只在 host 是多 IP 时传 target_session_attrs；直接跑 gscli
+        `-h a,b,c` 时 _conn_params 的 host 带逗号。两者任一成立即多节点。
+        单节点没有另一侧可查，不试旁路，免得每条命令多一条失败提示。
+        """
+        ex = self._executor
+        return bool(ex is not None and getattr(ex, "is_multi_host", False))
+
+    @staticmethod
+    def _node_label(info):
+        info = info or {}
+        host = info.get("host") or "?"
+        port = info.get("port")
+        in_rec = info.get("in_recovery")
+        role = "主" if in_rec is False else ("备" if in_rec else "未知")
+        node = "%s:%s" % (host, port) if port else str(host)
+        return node, role
+
+    @staticmethod
+    def _fetch_rows(conn, sql):
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            if not cur.description:
+                return [], []
+            headers = [d[0] for d in cur.description]
+            return headers, cur.fetchall()
+
+    @staticmethod
+    def _visibility(conn):
+        """可见会话数 / 该库连接总数，用来识别“权限只够看自己”。"""
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*), (SELECT numbackends FROM pg_stat_database"
+                    " WHERE datname = current_database()) FROM pg_stat_activity"
+                )
+                row = cur.fetchone()
+            if row:
+                return int(row[0] or 0), int(row[1] or 0)
+        except Exception as e:
+            _logger.debug("可见性探测失败: %r", e)
+        return None, None
+
+    @staticmethod
+    def _short_err(e):
+        text = str(e).strip() or e.__class__.__name__
+        return text.replace("\n", " ")[:160]
+
+    def _run_merged_diag(self, sql, order_column):
+        """本地连接 +（必要时）主库旁路各查一次，合成一张表。
+
+        :return: (headers, rows, status_text, ok)，ok=False 表示两路都没拿到表头
+        """
+        headers = None
+        order_idx = None
+        tagged = []      # [(node, role, row)]
+        stats = []       # [(where, node, role, n, visible, total)]
+        errs = []
+        seen_nodes = set()
+
+        def collect(conn, info, where):
+            nonlocal headers, order_idx
+            h, rows = self._fetch_rows(conn, sql)
+            if headers is None:
+                headers = h
+                if h and order_column in h:
+                    order_idx = h.index(order_column)
+            node, role = self._node_label(info)
+            vis, total = self._visibility(conn)
+            stats.append((where, node, role, len(rows), vis, total))
+            if node in seen_nodes:
+                # 主备切换窗口里两路可能落在同一节点，同一个视图没必要展示两遍
+                errs.append("两路落在同一节点（%s），已按单路展示" % node)
+                return
+            seen_nodes.add(node)
+            for row in rows:
+                tagged.append((node, role, row))
+
+        cur = self.current_cursor
+        local_conn = getattr(cur, "connection", None) if cur is not None else None
+        if local_conn is not None:
+            try:
+                collect(local_conn, getattr(self._executor, "node_info", None), "本地")
+            except Exception as e:
+                errs.append("本地连接查询失败：%s" % self._short_err(e))
+        else:
+            errs.append("本地连接不可用，未执行查询")
+
+        local_primary = self._local_is_primary()
+        if self._multi_node():
+            # 补主连接缺的那一侧：本地主 → 连备库，本地备 → 连主库
+            target = "read-only" if local_primary else "read-write"
+            where = "备库" if local_primary else "主库"
+            if self._diag is None:
+                errs.append("%s通道不可用：诊断通道未初始化" % where)
+            else:
+                try:
+                    with self._diag.session(target) as conn:
+                        collect(conn, self._diag.info(), where)
+                except Exception as e:
+                    errs.append("%s通道不可用：%s" % (where, self._short_err(e)))
+        elif not local_primary:
+            errs.append("未配置多节点地址（host 为单 IP），无法旁路查主库")
+
+        if headers is None:
+            return [], [], self._status_text(errs, stats, tagged), False
+
+        # 合并排序：耗时列可能是 timedelta（date_trunc 的结果）/ 数字 / None
+        if order_idx is not None:
+            def sort_key(item):
+                val = item[2][order_idx]
+                if val is None:
+                    return (1, 0.0)
+                if hasattr(val, "total_seconds"):
+                    return (0, -val.total_seconds())
+                try:
+                    return (0, -float(val))
+                except (TypeError, ValueError):
+                    return (1, 0.0)
+
+            tagged.sort(key=sort_key)
+
+        if len(tagged) > self.DIAG_LIMIT:
+            tagged = tagged[: self.DIAG_LIMIT]
+
+        out_headers = ["Node", "Role"] + list(headers)
+        out_rows = [(node, role) + tuple(row) for (node, role, row) in tagged]
+        return out_headers, out_rows, self._status_text(errs, stats, tagged), True
+
+    def _status_text(self, errs, stats, tagged):
+        parts = []
+        for where, node, role, n, vis, total in stats:
+            seg = "%s %s %s：%d 行" % (where, role, node, n)
+            if vis is not None and total is not None:
+                seg += "（可见会话 %d/%d）" % (vis, total)
+                if vis <= 1 and total and total > 1:
+                    seg += " ⚠ 只能看到自己的会话，需 monadmin 才能看全部"
+                elif where != "本地" and role == "备" and vis <= 1:
+                    # 旁路 read-only 由 libpq 按 host 顺序选第一台备库，可能落在
+                    # 不承载读业务的异步备上：那里查不到任何业务会话，空结果不是“没问题”
+                    seg += ("（该备库当前无其他可查会话；若读业务不打这台，"
+                            "数据无参考价值，用 \\diag 核对落点）")
+            parts.append(seg)
+        status = "；".join(parts)
+        if errs:
+            status = "\n".join(errs + ([status] if status else []))
+        if not tagged and status:
+            status += ("\n0 行 = 两路都没有符合条件的记录；"
+                       "若上面有通道失败，则结果不完整，不能当作“没有问题”。")
+        return status
+
     # ── 性能诊断（pg_catalog 原生视图，不依赖 dbe_perf 权限）──────────
 
     @staticmethod
@@ -1666,11 +2079,15 @@ class GSSpecial:
         return min(secs, upper)
 
     def _cmd_slow(self, pattern="", **_):
-        """\\slow [秒]：当前执行时间超过阈值的语句（pg_stat_activity）。
+        """\\slow [秒]：当前执行超过阈值的语句，主备两路合并。
 
         只反映“正在执行”，语句跑完即从视图消失，不是历史慢 SQL。历史慢 SQL
         要走 dbe_perf.statement_history，需要 sysadmin/monadmin 且只能在
         postgres 系统库查，普通业务账号查不了，所以这条命令不碰 dbe_perf。
+
+        pg_stat_activity 是节点本地视图：备库上只有备库自己的会话。集中式
+        一主两备下写业务在主库、读业务在备库，只看一边必然漏一半，所以两路
+        各查一次，输出带 Node/Role 两列；主连接本身就在主库时只查一路。
         """
         secs = self._parse_seconds(pattern)
         query = """
@@ -1691,14 +2108,20 @@ class GSSpecial:
             ORDER BY query_start
             LIMIT 20
         """.format(secs=secs)
-        yield (None, None, None, None, query, True, True)
+        headers, rows, status, ok = self._run_merged_diag(query, "Duration")
+        if not ok:
+            yield (None, None, None, status, "", False, True)
+            return
+        yield (None, rows, headers, status, "", True, True)
 
-    def _cmd_xact(self, **_):
-        """\\xact：运行超过 1 分钟的事务。
+    def _cmd_xact(self, pattern="", **_):
+        """\\xact [秒]：运行超过 N 秒的事务，默认 60 秒，主备两路合并。
 
         含长时间 active 的事务和 idle in transaction（持锁不提交，锁表与表
-        膨胀的常见原因）。State Age 是当前状态已持续的时长。
+        膨胀的常见原因）。State Age 是当前状态已持续的时长。事务同样只属于
+        单个节点，主库的写事务和备库的读事务必须两边都查才看得全。
         """
+        secs = self._parse_seconds(pattern, default=60)
         query = """
             SELECT
                 pid,
@@ -1711,14 +2134,22 @@ class GSSpecial:
                 substr(query, 1, 100) AS "Last Query"
             FROM pg_stat_activity
             WHERE xact_start IS NOT NULL
-              AND now() - xact_start > interval '1 minute'
+              AND now() - xact_start > interval '{secs} seconds'
             ORDER BY xact_start
             LIMIT 20
-        """
-        yield (None, None, None, None, query, True, True)
+        """.format(secs=secs)
+        headers, rows, status, ok = self._run_merged_diag(query, "Xact Age")
+        if not ok:
+            yield (None, None, None, status, "", False, True)
+            return
+        yield (None, rows, headers, status, "", True, True)
 
     def _cmd_lock(self, **_):
-        """\\lock：锁等待及阻塞者。
+        """\\lock：锁等待及阻塞者，主备两路合并。
+
+        锁是节点本地的：主库上写业务的锁等待、备库上读业务的锁等待是两套，
+        只看一边会漏。两路各查一次，输出带 Node/Role 区分，不要把两个节点的
+        等待链当成一条。
 
         GaussDB 没有 pg_blocking_pids()，这里把 pg_locks 自关联求阻塞者：
         w 是未授予（等待中）的锁，b 是同一锁对象上已授予的锁，w.pid <> b.pid。
@@ -1760,16 +2191,78 @@ class GSSpecial:
             ORDER BY wa.query_start
             LIMIT 50
         """
-        yield (None, None, None, None, query, True, True)
+        headers, rows, status, ok = self._run_merged_diag(query, "Wait Time")
+        if not ok:
+            yield (None, None, None, status, "", False, True)
+            return
+        yield (None, rows, headers, status, "", True, True)
 
-    def _cmd_tablestat(self, **_):
-        """\\tablestat：表扫描统计，按顺序扫描次数排序。
+    def _cmd_diag(self, **_):
+        """\\diag：诊断旁路连接的状态。
+
+        显示主连接所在节点、旁路目标（缺的那一侧）、旁路连接是否已建立、
+        还剩多少空闲/存活时间、累计建连次数，以及当前账号在
+        pg_stat_activity 里的可见性。排查“\\slow 为什么是空结果”时先看这里：
+        节点对不对、权限够不够、旁路落在哪台。
+        """
+        lines = []
+        local_info = getattr(self._executor, "node_info", None) or {}
+        local_node, local_role = self._node_label(local_info)
+        local_primary = self._local_is_primary()
+        lines.append("主连接：%s（%s）" % (local_node, local_role))
+
+        if not self._multi_node():
+            lines.append("旁路：单节点配置（host 单 IP），不做旁路")
+        else:
+            target = "read-only" if local_primary else "read-write"
+            target_name = "备库" if local_primary else "主库"
+            lines.append("旁路目标：%s（target_session_attrs=%s）" % (target_name, target))
+
+        if self._diag is None:
+            lines.append("诊断通道：未初始化（executor 未注入）")
+        else:
+            st = self._diag.status()
+            if st["open"]:
+                node, role = self._node_label(st)
+                lines.append(
+                    "诊断通道：%s（%s）已建立，空闲剩余 %ds / 存活剩余 %ds"
+                    % (node, role, int(st.get("idle_left", 0)),
+                       int(st.get("life_left", 0)))
+                )
+            else:
+                lines.append("诊断通道：未建立（懒建，执行 \\slow 时才连）")
+            lines.append(
+                "  累计建立 %d 次 / 关闭 %d 次" % (st["created"], st["closed"])
+            )
+            if st.get("last_error"):
+                lines.append("  上次建连失败：%s" % st["last_error"])
+
+        cur = self.current_cursor
+        conn = getattr(cur, "connection", None) if cur is not None else None
+        if conn is not None:
+            vis, total = self._visibility(conn)
+            if vis is not None:
+                lines.append("本连接所在库：可见会话 %d / 连接总数 %d" % (vis, total))
+                if vis <= 1 and total and total > 1:
+                    lines.append("  ⚠ 只能看到自己的会话，需要 monadmin 才能看全部")
+        yield (None, None, None, "\n".join(lines), "", True, True)
+
+    def _cmd_tablestat(self, pattern="", **_):
+        r"""\tablestat [pattern]：表扫描统计。
+
+        不带参数时按 seq_scan 列 Top 20；带 ``表名`` 只显示该表（跨 schema 同名
+        表都会列出），带 ``schema.表名`` 精确到某个 schema；`*` `?` 通配、中文
+        表名均可（与 \d 系列同一套 pattern 规则）。
 
         seq_scan 远大于 idx_scan 且表不小的，是缺索引嫌疑；n_dead_tup 高说明
         该 vacuum。Live/Dead Rows 是统计估算值（n_live_tup/n_dead_tup），
         没 analyze 过会是 0，不能当真实行数。
         """
-        query = """
+        where = ""
+        if pattern:
+            conds = self._name_conditions(pattern, "schemaname", "relname")
+            where = "WHERE " + " AND ".join(conds) if conds else ""
+        query = f"""
             SELECT
                 schemaname AS "Schema",
                 relname AS "Table",
@@ -1779,6 +2272,7 @@ class GSSpecial:
                 n_dead_tup AS "Dead(est)",
                 pg_size_pretty(pg_total_relation_size(relid)) AS "Total Size"
             FROM pg_stat_user_tables
+            {where}
             ORDER BY seq_scan DESC
             LIMIT 20
         """
@@ -1808,20 +2302,19 @@ class GSSpecial:
         yield (None, None, None, None, query, True, True)
 
     def _cmd_distribution(self, pattern="", **_):
-        """\\dist：显示表的 Schema / 名称 / 类型 / 占用大小。
+        r"""\dist [pattern]：显示表的 Schema / 名称 / 类型 / 占用大小。
 
         集中式部署没有分布/分片信息，这里只给表的基本信息与体积。
+        pattern 与 \d 系列同一套规则：`*` `?` 通配、`schema.` 前缀、中文表名。
         """
         if not pattern:
             # 这类"提示文本"必须放 status 位（第 4 个），放第 5 个会被当 SQL 发给数据库
             yield (None, None, None,
-                   "请指定表名：\\dist <表名>", "", False, True)
+                   "请指定表名：\\dist [schema.]表名[*]", "", False, True)
             return
-        safe_pattern = _sanitize_identifier(pattern)
-        if not safe_pattern:
-            yield (None, None, None,
-                   "表名不合法：%s（只允许字母、数字、下划线）" % pattern, "", False, True)
-            return
+
+        conds = self._name_conditions(pattern, "n.nspname", "c.relname")
+        where = "WHERE " + " AND ".join(conds) if conds else ""
         query = f"""
             SELECT
                 n.nspname AS "Schema",
@@ -1833,7 +2326,8 @@ class GSSpecial:
                 pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) AS "Size"
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
-            WHERE c.relname = '{safe_pattern}'
+            {where}
+            ORDER BY 1, 2
         """
         yield (None, None, None, None, query, True, True)
 
