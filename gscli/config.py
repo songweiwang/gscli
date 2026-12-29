@@ -33,6 +33,22 @@ def _warn_once(path, exc):
     )
 
 
+def _strip_value_quotes(cfg):
+    """去掉配置值外层成对的引号，对齐旧版 list_values=True 的解析结果。
+
+    list_values=False 时 ConfigObj 不再剥引号：默认 gslirc 的 [colors] 写的是
+    'bg:#008888 #ffffff'，读出来就带上了单引号，传给 pygments/prompt_toolkit
+    会报 wrong color format（启动即崩）。这里递归把成对的 '...' / "..." 剥掉。
+    """
+    for key, value in list(cfg.items()):
+        if isinstance(value, dict):
+            _strip_value_quotes(value)
+        elif (isinstance(value, str) and len(value) >= 2
+              and value[0] == value[-1] and value[0] in ("'", '"')):
+            cfg[key] = value[1:-1]
+    return cfg
+
+
 def _parse_config(path, encoding="utf-8"):
     """解析配置文件：以 list_values=False 为准，失败时回退旧版列表格式。
 
@@ -44,7 +60,7 @@ def _parse_config(path, encoding="utf-8"):
     （旧数据已被拆过，个别引号/空格可能有残留，重新 \\ns 一次即可）。
     """
     try:
-        return ConfigObj(
+        cfg = ConfigObj(
             expanduser(path), interpolation=False, encoding=encoding,
             list_values=False,
         )
@@ -59,6 +75,7 @@ def _parse_config(path, encoding="utf-8"):
                 if isinstance(v, list):
                     nq[k] = ", ".join(str(x).strip('"') for x in v)
         return cfg
+    return _strip_value_quotes(cfg)
 
 
 def _load_user_config(path):
@@ -120,7 +137,9 @@ def load_config(usr_cfg, def_cfg=None):
     # see https://github.com/dbcli/gscli/issues/1240 and https://github.com/DiffSK/configobj/issues/171
     if def_cfg:
         cfg = ConfigObj(list_values=False)
-        cfg.merge(ConfigObj(def_cfg, interpolation=False, list_values=False))
+        cfg.merge(_strip_value_quotes(
+            ConfigObj(def_cfg, interpolation=False, list_values=False)
+        ))
         cfg.merge(_load_user_config(usr_cfg))
     else:
         cfg = _load_user_config(usr_cfg)
