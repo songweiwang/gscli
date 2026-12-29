@@ -33,17 +33,51 @@ def _warn_once(path, exc):
     )
 
 
+def _parse_config(path, encoding="utf-8"):
+    """解析配置文件：以 list_values=False 为准，失败时回退旧版列表格式。
+
+    2026-12 之前 ConfigObj 默认 list_values=True，[named queries] 里含逗号的
+    SQL 被当列表处理；再经一次写盘后，含引号的元素会被加上引号转义
+    （如 ``slow_sql = "SELECT a, 'x'", b FROM t``），这种行在
+    list_values=False 下解析不了。这里回退旧解析方式，并把命名查询里的
+    列表值拼回一行字符串，避免 _check_and_repair 把用户整份配置当坏文件重置。
+    （旧数据已被拆过，个别引号/空格可能有残留，重新 \\ns 一次即可）。
+    """
+    try:
+        return ConfigObj(
+            expanduser(path), interpolation=False, encoding=encoding,
+            list_values=False,
+        )
+    except Exception:
+        cfg = ConfigObj(
+            expanduser(path), interpolation=False, encoding=encoding,
+            list_values=True,
+        )
+        nq = cfg.get("named queries")
+        if nq:
+            for k, v in list(nq.items()):
+                if isinstance(v, list):
+                    nq[k] = ", ".join(str(x).strip('"') for x in v)
+        return cfg
+
+
 def _load_user_config(path):
     """解析用户配置；语法错误只告警，不中断启动。
 
     ConfigObj 对语法很挑（例如不带引号的续行会直接 ParseError），一旦手改出这样的
     行，整个 CLI 就起不来了。这里退化成"忽略这一份、用默认值"，至少还能连库干活。
+
+    list_values=False：ConfigObj 默认把值里的逗号当列表分隔符，于是
+    ``[named queries]`` 里 ``slow = SELECT a, b FROM t`` 这种单行 SQL 读回来会变成
+    ``['SELECT a', 'b FROM t']``，执行时当不成 SQL。命名查询存的都是整条 SQL，
+    逗号是语法的一部分，必须原样保留。确实需要列表的项（如 gated_schemas）
+    由使用方按逗号自行拆分，main._as_list 已兼容字符串。
     """
     try:
-        return ConfigObj(expanduser(path), interpolation=False, encoding="utf-8")
+        return _parse_config(path)
     except Exception as exc:  # ParseError / IOError / UnicodeDecodeError ...
         _warn_once(path, exc)
-        return ConfigObj()
+        return ConfigObj(list_values=False)
 
 
 def _quarantine_broken(path):
@@ -67,7 +101,7 @@ def _check_and_repair(path):
     if not exists(path):
         return
     try:
-        ConfigObj(path, interpolation=False, encoding="utf-8")
+        _parse_config(path)
     except Exception as exc:
         backup = _quarantine_broken(path)
         if backup:
@@ -85,8 +119,8 @@ def load_config(usr_cfg, def_cfg=None):
     # avoid config merges when possible. For writing, we need an umerged config instance.
     # see https://github.com/dbcli/gscli/issues/1240 and https://github.com/DiffSK/configobj/issues/171
     if def_cfg:
-        cfg = ConfigObj()
-        cfg.merge(ConfigObj(def_cfg, interpolation=False))
+        cfg = ConfigObj(list_values=False)
+        cfg.merge(ConfigObj(def_cfg, interpolation=False, list_values=False))
         cfg.merge(_load_user_config(usr_cfg))
     else:
         cfg = _load_user_config(usr_cfg)

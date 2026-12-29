@@ -463,18 +463,21 @@ class GSSpecial:
         # 性能诊断：全部走 pg_catalog 原生视图，不依赖 dbe_perf 权限
         # （生产账号通常没有 sysadmin/monadmin，statement_history 也查不了）
         self.register(
-            self._cmd_slow, '\\slow', '\\slow [seconds]',
-            'Show running statements slower than N seconds (default 1).',
+            self._cmd_slow, '\\slow', '\\slow [seconds] [--sql]',
+            'Show running statements slower than N seconds (default 1).'
+            ' --sql prints the SQL without running it.',
             arg_type=NO_QUERY,
         )
         self.register(
-            self._cmd_xact, '\\xact', '\\xact [seconds]',
-            'Show transactions running longer than N seconds (default 60).',
+            self._cmd_xact, '\\xact', '\\xact [seconds] [--sql]',
+            'Show transactions running longer than N seconds (default 60).'
+            ' --sql prints the SQL without running it.',
             arg_type=NO_QUERY,
         )
         self.register(
-            self._cmd_lock, '\\lock', '\\lock',
-            'Show lock waits with blocking session details.',
+            self._cmd_lock, '\\lock', '\\lock [--sql]',
+            'Show lock waits with blocking session details.'
+            ' --sql prints the SQL without running it.',
             arg_type=NO_QUERY,
         )
         self.register(
@@ -2078,6 +2081,18 @@ class GSSpecial:
             return default
         return min(secs, upper)
 
+    @staticmethod
+    def _split_sql_flag(pattern):
+        """拆出 --sql 标记：只打印本次要执行的 SQL，不连库、不执行。
+
+        位置随意：`\\slow --sql 5` 与 `\\slow 5 --sql` 等价。
+        返回 (是否要求打印, 去掉标记后的参数)。
+        """
+        tokens = str(pattern or "").split()
+        if "--sql" not in tokens:
+            return False, pattern
+        return True, " ".join(t for t in tokens if t != "--sql")
+
     def _cmd_slow(self, pattern="", **_):
         """\\slow [秒]：当前执行超过阈值的语句，主备两路合并。
 
@@ -2089,6 +2104,7 @@ class GSSpecial:
         一主两备下写业务在主库、读业务在备库，只看一边必然漏一半，所以两路
         各查一次，输出带 Node/Role 两列；主连接本身就在主库时只查一路。
         """
+        show_sql, pattern = self._split_sql_flag(pattern)
         secs = self._parse_seconds(pattern)
         query = """
             SELECT
@@ -2108,6 +2124,9 @@ class GSSpecial:
             ORDER BY query_start
             LIMIT 20
         """.format(secs=secs)
+        if show_sql:
+            yield (None, None, None, query.strip(), "", True, True)
+            return
         headers, rows, status, ok = self._run_merged_diag(query, "Duration")
         if not ok:
             yield (None, None, None, status, "", False, True)
@@ -2121,6 +2140,7 @@ class GSSpecial:
         膨胀的常见原因）。State Age 是当前状态已持续的时长。事务同样只属于
         单个节点，主库的写事务和备库的读事务必须两边都查才看得全。
         """
+        show_sql, pattern = self._split_sql_flag(pattern)
         secs = self._parse_seconds(pattern, default=60)
         query = """
             SELECT
@@ -2138,13 +2158,16 @@ class GSSpecial:
             ORDER BY xact_start
             LIMIT 20
         """.format(secs=secs)
+        if show_sql:
+            yield (None, None, None, query.strip(), "", True, True)
+            return
         headers, rows, status, ok = self._run_merged_diag(query, "Xact Age")
         if not ok:
             yield (None, None, None, status, "", False, True)
             return
         yield (None, rows, headers, status, "", True, True)
 
-    def _cmd_lock(self, **_):
+    def _cmd_lock(self, pattern="", **_):
         """\\lock：锁等待及阻塞者，主备两路合并。
 
         锁是节点本地的：主库上写业务的锁等待、备库上读业务的锁等待是两套，
@@ -2156,6 +2179,7 @@ class GSSpecial:
         表名走 pg_class/pg_namespace 拼接，不用 ::regclass（避免 oid 转换差异）。
         已在内网实测（GaussDB Kernel 507.0.0 / gsrpt001db）验证阻塞关系正确。
         """
+        show_sql, _ = self._split_sql_flag(pattern)
         query = """
             SELECT
                 w.pid AS "Blocked PID",
@@ -2191,6 +2215,9 @@ class GSSpecial:
             ORDER BY wa.query_start
             LIMIT 50
         """
+        if show_sql:
+            yield (None, None, None, query.strip(), "", True, True)
+            return
         headers, rows, status, ok = self._run_merged_diag(query, "Wait Time")
         if not ok:
             yield (None, None, None, status, "", False, True)
